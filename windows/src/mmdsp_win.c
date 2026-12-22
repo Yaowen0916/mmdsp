@@ -862,7 +862,7 @@ static void player_tick(Player *p)
 enum {
     ID_LIST = 100, ID_PLAY, ID_STOP, ID_PREV, ID_NEXT, ID_CONT, ID_LOOP,
     ID_RESCAN, ID_FOLDER, ID_MIDI, ID_FILTER, ID_VOL, ID_STATUS,
-    ID_OUT_FM, ID_OUT_MIDI, ID_WAVE, ID_WAVE_TEST
+    ID_OUT_FM, ID_OUT_MIDI, ID_WAVE, ID_WAVE_TEST, ID_LANG
 };
 
 typedef struct {
@@ -875,7 +875,7 @@ typedef struct {
 
 static HWND g_hwnd, g_list, g_status, g_midi_combo, g_filter, g_vol;
 static HWND g_btn_play, g_btn_cont, g_btn_loop, g_radio_fm, g_radio_midi;
-static HWND g_wave_combo, g_btn_wave_test;
+static HWND g_wave_combo, g_btn_wave_test, g_lang_combo;
 static int g_out_fm = 0;            /* 0 = MIDI, 1 = FM local synthesis */
 /* waveOut for FM mode */
 #define WAVE_BUFS 4
@@ -886,7 +886,7 @@ static int16_t g_wave_data[WAVE_BUFS][WAVE_FRAMES * 2];
 static int g_wave_next = 0;
 static int g_wave_queued[WAVE_BUFS] = {0};
 static int g_wave_dev = -1;                 /* -1 = WAVE_MAPPER (Windows default) */
-static wchar_t g_wave_dev_name[128] = L"Windows 預設";
+static wchar_t g_wave_dev_name[128] = L"Windows default";
 static volatile int g_wave_error = 0;
 static Entry *g_entries = NULL;
 static int g_count = 0, g_cap = 0;
@@ -906,6 +906,98 @@ static int g_loop_setting = 1;
 static wchar_t g_now_title[512] = L"";
 static wchar_t g_now_file[MAX_PATH] = L"";
 static HFONT g_font, g_font_big, g_font_mono;
+
+/* ---- UI language: 0 = Traditional Chinese, 1 = English, 2 = Japanese ---- */
+static int g_lang = 0;
+enum {
+    S_TITLE, S_PLAY, S_PAUSE, S_RESUME, S_STOP, S_PREV, S_NEXT, S_CONT,
+    S_LOOP_INF, S_LOOP_OFF, S_LOOP_1, S_LOOP_2, S_RESCAN, S_FOLDER,
+    S_FILTER, S_OUTPUT, S_FM_LOCAL, S_FM_TEST, S_VOLUME, S_NOT_PLAYING,
+    S_CHANNELS, S_PAUSED, S_PLAYING, S_STOPPED, S_CONT_SUFFIX,
+    S_HINT_FM, S_HINT_MIDI, S_SCANNING, S_SCAN_DONE, S_NO_MIDI,
+    S_MIDI_FAIL, S_WAVE_DEFAULT, S_WAVE_DEV, S_FM_AUDIO, S_TEST_PLAYING,
+    S_FM_DEV_FAIL, S_TEST_FAIL, S_TEST_SENT, S_FM_OPEN_FAIL, S_OUT_FM,
+    S_OUT_MIDI, S_NO_MIDI_OUT, S_OPEN_FAIL, S_BAD_SIZE, S_NOT_MDX,
+    S_NOW_FM, S_NOW, S_ENDED, S_STOPPED_N, S_PICK_FOLDER, S_MIDI_OUT,
+    S_WAVE_DEV_SET, S_LANG_SET, S_COUNT
+};
+static const wchar_t *const g_str[S_COUNT][3] = {
+ {L"MMDSP — MDX 播放器（FM 本機合成 / MIDI 輸出）", L"MMDSP — MDX Player (local FM / MIDI out)", L"MMDSP — MDXプレーヤー（FMローカル合成 / MIDI出力）"},
+ {L"▶ 播放", L"▶ Play", L"▶ 再生"},
+ {L"⏸ 暫停", L"⏸ Pause", L"⏸ 一時停止"},
+ {L"▶ 繼續", L"▶ Resume", L"▶ 再開"},
+ {L"■ 停止", L"■ Stop", L"■ 停止"},
+ {L"⏮ 上一首", L"⏮ Prev", L"⏮ 前へ"},
+ {L"⏭ 下一首", L"⏭ Next", L"⏭ 次へ"},
+ {L"連續播放", L"Continuous", L"連続再生"},
+ {L"迴圈：無限", L"Loop: ∞", L"ループ：無限"},
+ {L"迴圈：關", L"Loop: off", L"ループ：オフ"},
+ {L"迴圈：1次", L"Loop: 1x", L"ループ：1回"},
+ {L"迴圈：2次", L"Loop: 2x", L"ループ：2回"},
+ {L"重新掃描", L"Rescan", L"再スキャン"},
+ {L"開啟資料夾…", L"Open folder…", L"フォルダを開く…"},
+ {L"篩選檔名／標題…", L"Filter name / title…", L"ファイル名／タイトルで絞り込み…"},
+ {L"輸出：", L"Output:", L"出力："},
+ {L"FM 本機合成", L"FM (local)", L"FMローカル合成"},
+ {L"FM測試音", L"FM test", L"FMテスト音"},
+ {L"音量", L"Volume", L"音量"},
+ {L"（未播放）", L"(not playing)", L"（未再生）"},
+ {L"通道", L"tracks", L"トラック"},
+ {L"暫停", L"Paused", L"一時停止"},
+ {L"播放中", L"Playing", L"再生中"},
+ {L"停止", L"Stopped", L"停止"},
+ {L"・連續播放", L" · continuous", L"・連続再生"},
+ {L"A–H：FM 本機合成（MDX 自己的音色）    P–W：本機合成鼓    Enter 播放 / Space 暫停 / Esc 停止 / N 下一首 / P 上一首",
+  L"A–H: local FM (MDX voices)    P–W: local drums    Enter play / Space pause / Esc stop / N next / P prev",
+  L"A–H：FMローカル合成（MDX音色）    P–W：ローカルドラム    Enter 再生 / Space 一時停止 / Esc 停止 / N 次へ / P 前へ"},
+ {L"A–H：FM → MIDI ch1–8    P–W：PCM 鼓 → ch10    Enter 播放 / Space 暫停 / Esc 停止 / N 下一首 / P 上一首",
+  L"A–H: FM → MIDI ch1–8    P–W: PCM drums → ch10    Enter play / Space pause / Esc stop / N next / P prev",
+  L"A–H：FM → MIDI ch1–8    P–W：PCMドラム → ch10    Enter 再生 / Space 一時停止 / Esc 停止 / N 次へ / P 前へ"},
+ {L"掃描中：%s …", L"Scanning: %s …", L"スキャン中：%s …"},
+ {L"%s — 共 %d 個 MDX（子目錄全掃）。雙擊或 Enter 播放，Space 暫停，Esc 停止。",
+  L"%s — %d MDX files (all subfolders). Double-click or Enter to play, Space pause, Esc stop.",
+  L"%s — MDX %d件（全サブフォルダ）。ダブルクリック／Enterで再生、Space一時停止、Esc停止。"},
+ {L"（沒有 MIDI 裝置）", L"(no MIDI device)", L"（MIDIデバイスなし）"},
+ {L"MIDI 裝置開啟失敗，請換一個裝置。", L"Could not open MIDI device; pick another.", L"MIDIデバイスを開けません。別のデバイスを選んでください。"},
+ {L"Windows 預設", L"Windows default", L"Windows既定"},
+ {L"FM 音效裝置", L"FM audio device", L"FMオーディオデバイス"},
+ {L"FM音效：%s", L"FM audio: %s", L"FM音声：%s"},
+ {L"播放中不用測試音；FM 沒聲請看下方 FM音效裝置選得對不對。",
+  L"No test tone while playing; if FM is silent, check the FM audio device below.",
+  L"再生中はテスト音不要。FMが無音なら下のFM音声デバイスを確認してください。"},
+ {L"FM 音效裝置開啟失敗，請換一個 FM音效裝置。",
+  L"Could not open FM audio device; pick another.",
+  L"FM音声デバイスを開けません。別のデバイスを選んでください。"},
+ {L"FM 測試音送出失敗，請換一個 FM音效裝置。",
+  L"FM test tone failed; pick another FM audio device.",
+  L"FMテスト音を送れません。別のFM音声デバイスを選んでください。"},
+ {L"FM 測試音（660Hz）→ %s，聽不到就換 FM音效裝置。",
+  L"FM test tone (660 Hz) → %s; if silent, pick another FM audio device.",
+  L"FMテスト音（660Hz）→ %s。聞こえなければFM音声デバイスを変更してください。"},
+ {L"FM 本機輸出開啟失敗（音效裝置忙碌？）。",
+  L"Could not open local FM output (audio device busy?).",
+  L"FMローカル出力を開けません（デバイス使用中？）。"},
+ {L"輸出：FM 本機合成 → %s（不經 MIDI）。", L"Output: local FM → %s (no MIDI).", L"出力：FMローカル合成 → %s（MIDI経由なし）。"},
+ {L"輸出：MIDI（送 USB MIDI / SC-8850）。", L"Output: MIDI (USB MIDI / SC-8850).", L"出力：MIDI（USB MIDI / SC-8850へ送信）。"},
+ {L"沒有可用的 MIDI 輸出裝置（或改選 FM 本機輸出）。",
+  L"No MIDI output device available (or switch to local FM).",
+  L"利用できるMIDI出力デバイスがありません（FMローカル出力に切り替えてください）。"},
+ {L"開不了檔案：%s", L"Cannot open file: %s", L"ファイルを開けません：%s"},
+ {L"檔案大小異常。", L"Invalid file size.", L"ファイルサイズが異常です。"},
+ {L"不是可播的 MDX（或 LZX 壓縮）：%s", L"Not a playable MDX (or LZX-compressed): %s", L"再生できるMDXではありません（LZX圧縮の可能性）：%s"},
+ {L"播放中（FM → %s）：%s", L"Playing (FM → %s): %s", L"再生中（FM → %s）：%s"},
+ {L"播放中：%s", L"Playing: %s", L"再生中：%s"},
+ {L"播放結束。共 %d 個 MDX。", L"Playback finished. %d MDX files.", L"再生終了。MDX %d件。"},
+ {L"已停止。共 %d 個 MDX。", L"Stopped. %d MDX files.", L"停止しました。MDX %d件。"},
+ {L"選擇 MDX 資料夾（子目錄全掃）", L"Choose MDX folder (all subfolders)", L"MDXフォルダを選択（全サブフォルダ）"},
+ {L"MIDI 輸出：%s", L"MIDI output: %s", L"MIDI出力：%s"},
+ {L"FM音效裝置：%s（按 FM測試音確認出聲）",
+  L"FM audio device: %s (use FM test to check sound)",
+  L"FM音声デバイス：%s（FMテスト音で確認）"},
+ {L"語言：中文。共 %d 個 MDX。", L"Language: English. %d MDX files.", L"言語：日本語。MDX %d件。"},
+};
+#define TR(id) (g_str[id][g_lang])
+
 
 static void midi_cb(void *ctx, int status, int d1, int d2)
 {
@@ -1070,12 +1162,12 @@ static void do_scan(const wchar_t *folder)
     size_t L = wcslen(g_folder);
     while (L > 3 && g_folder[L-1] == L'\\') g_folder[--L] = 0;
     free_entries();
-    set_status(L"掃描中：%s …", g_folder);
+    set_status(TR(S_SCANNING), g_folder);
     UpdateWindow(g_status);
     scan_dir(g_folder, L"", 0);
     if (g_count > 1) qsort(g_entries, g_count, sizeof(Entry), entry_cmp);
     rebuild_view();
-    set_status(L"%s — 共 %d 個 MDX（子目錄全掃）。雙擊或 Enter 播放，Space 暫停，Esc 停止。",
+    set_status(TR(S_SCAN_DONE),
                g_folder, g_count);
     WritePrivateProfileStringW(L"MMDSP", L"Folder", g_folder, g_ini);
 }
@@ -1130,14 +1222,14 @@ static void midi_fill_combo(void)
             prefer = (int)i;
     }
     if (n == 0) {
-        SendMessageW(g_midi_combo, CB_ADDSTRING, 0, (LPARAM)L"（沒有 MIDI 裝置）");
+        SendMessageW(g_midi_combo, CB_ADDSTRING, 0, (LPARAM)TR(S_NO_MIDI));
         SendMessageW(g_midi_combo, CB_SETCURSEL, 0, 0);
         return;
     }
     if (pick < 0) pick = prefer >= 0 ? prefer : 0;
     SendMessageW(g_midi_combo, CB_SETCURSEL, pick, 0);
     if (midi_open_dev(pick) != 0)
-        set_status(L"MIDI 裝置開啟失敗，請換一個裝置。");
+        set_status(TR(S_MIDI_FAIL));
 }
 
 /* ---- FM waveOut ---- */
@@ -1180,13 +1272,13 @@ static int wave_open(void)
     g_wave_next = 0;
     g_wave_error = 0;
     if (g_wave_dev < 0) {
-        wcsncpy(g_wave_dev_name, L"Windows 預設", 127);
+        wcsncpy(g_wave_dev_name, TR(S_WAVE_DEFAULT), 127);
     } else {
         WAVEOUTCAPSW caps;
         if (waveOutGetDevCapsW((UINT)g_wave_dev, &caps, sizeof(caps)) == MMSYSERR_NOERROR)
             wcsncpy(g_wave_dev_name, caps.szPname, 127);
         else
-            wcsncpy(g_wave_dev_name, L"FM 音效裝置", 127);
+            wcsncpy(g_wave_dev_name, TR(S_WAVE_DEV), 127);
     }
     g_wave_dev_name[127] = 0;
     return 0;
@@ -1212,7 +1304,8 @@ static void wave_close(void)
 static void wave_fill_combo(void)
 {
     SendMessageW(g_wave_combo, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_wave_combo, CB_ADDSTRING, 0, (LPARAM)L"FM音效：Windows預設");
+    { wchar_t label[160]; _snwprintf(label, 159, TR(S_FM_AUDIO), TR(S_WAVE_DEFAULT));
+      SendMessageW(g_wave_combo, CB_ADDSTRING, 0, (LPARAM)label); }
     wchar_t saved[256] = L"";
     GetPrivateProfileStringW(L"MMDSP", L"WaveDevice", L"", saved, 255, g_ini);
     UINT n = waveOutGetNumDevs();
@@ -1222,7 +1315,7 @@ static void wave_fill_combo(void)
         WAVEOUTCAPSW caps;
         if (waveOutGetDevCapsW(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
         wchar_t label[160];
-        _snwprintf(label, 159, L"FM音效：%s", caps.szPname);
+        _snwprintf(label, 159, TR(S_FM_AUDIO), caps.szPname);
         SendMessageW(g_wave_combo, CB_ADDSTRING, 0, (LPARAM)label);
         if (saved[0] && !_wcsicmp(caps.szPname, saved)) {
             pick = (int)i + 1;
@@ -1237,11 +1330,11 @@ static void wave_fill_combo(void)
 static void wave_test_tone(void)
 {
     if (g_playing) {
-        set_status(L"播放中不用測試音；FM 沒聲請看下方 FM音效裝置選得對不對。");
+        set_status(TR(S_TEST_PLAYING));
         return;
     }
     if (wave_open() != 0) {
-        set_status(L"FM 音效裝置開啟失敗，請換一個 FM音效裝置。");
+        set_status(TR(S_FM_DEV_FAIL));
         return;
     }
     wave_stop();
@@ -1258,11 +1351,11 @@ static void wave_test_tone(void)
         g_wave_queued[b] = 1;
         if (waveOutWrite(g_wave, &g_wave_hdr[b], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
             g_wave_queued[b] = 0;
-            set_status(L"FM 測試音送出失敗，請換一個 FM音效裝置。");
+            set_status(TR(S_TEST_FAIL));
             return;
         }
     }
-    set_status(L"FM 測試音（660Hz）→ %s，聽不到就換 FM音效裝置。", g_wave_dev_name);
+    set_status(TR(S_TEST_SENT), g_wave_dev_name);
 }
 /* Switch output FM <-> MIDI.  Sounding notes stop on the old output;
    the song position keeps going and new notes sound on the new output. */
@@ -1293,7 +1386,7 @@ static void set_output(int fm, int announce)
     LeaveCriticalSection(&g_lock);
     if (fm) {
         if (wave_open() != 0 && announce)
-            set_status(L"FM 本機輸出開啟失敗（音效裝置忙碌？）。");
+            set_status(TR(S_FM_OPEN_FAIL));
         else if (g_wave && !g_paused) waveOutRestart(g_wave);
     } else {
         wave_stop();
@@ -1302,8 +1395,8 @@ static void set_output(int fm, int announce)
     SendMessageW(g_radio_midi, BM_SETCHECK, fm ? BST_UNCHECKED : BST_CHECKED, 0);
     WritePrivateProfileStringW(L"MMDSP", L"Output", fm ? L"FM" : L"MIDI", g_ini);
     if (announce) {
-        if (fm) set_status(L"輸出：FM 本機合成 → %s（不經 MIDI）。", g_wave_dev_name);
-        else set_status(L"輸出：MIDI（送 USB MIDI / SC-8850）。");
+        if (fm) set_status(TR(S_OUT_FM), g_wave_dev_name);
+        else set_status(TR(S_OUT_MIDI));
     }
     InvalidateRect(g_hwnd, NULL, FALSE);
 }
@@ -1424,34 +1517,34 @@ static void stop_playback(int join)
     LeaveCriticalSection(&g_lock);
     wave_stop();
     g_playing = 0;
-    SetWindowTextW(g_btn_play, L"▶ 播放");
+    SetWindowTextW(g_btn_play, TR(S_PLAY));
 }
 
 static int play_entry(int idx)
 {
     if (idx < 0 || idx >= g_count) return -1;
     if (!g_out_fm && !g_midi_out) {
-        set_status(L"沒有可用的 MIDI 輸出裝置（或改選 FM 本機輸出）。");
+        set_status(TR(S_NO_MIDI_OUT));
         return -1;
     }
     if (g_out_fm && wave_open() != 0) {
-        set_status(L"FM 本機輸出開啟失敗（音效裝置忙碌？）。");
+        set_status(TR(S_FM_OPEN_FAIL));
         return -1;
     }
     stop_playback(1);
     FILE *f = wfopen_long(g_entries[idx].path, L"rb");
-    if (!f) { set_status(L"開不了檔案：%s", g_entries[idx].rel); return -1; }
+    if (!f) { set_status(TR(S_OPEN_FAIL), g_entries[idx].rel); return -1; }
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (size <= 0 || size > 64 * 1024 * 1024) { fclose(f); set_status(L"檔案大小異常。"); return -1; }
+    if (size <= 0 || size > 64 * 1024 * 1024) { fclose(f); set_status(TR(S_BAD_SIZE)); return -1; }
     uint8_t *data = malloc(size);
     if (fread(data, 1, size, f) != (size_t)size) { fclose(f); free(data); return -1; }
     fclose(f);
     EnterCriticalSection(&g_lock);
     int rc = player_load(&g_player, data, size);
     if (rc != 0) { free(data); LeaveCriticalSection(&g_lock);
-                   set_status(L"不是可播的 MDX（或 LZX 壓縮）：%s", g_entries[idx].rel); return -1; }
+                   set_status(TR(S_NOT_MDX), g_entries[idx].rel); return -1; }
     g_player.loop_setting = g_loop_setting;
     LeaveCriticalSection(&g_lock);
     g_current = idx;
@@ -1474,9 +1567,9 @@ static int play_entry(int idx)
     g_paused = 0;
     g_playing = 1;
     g_thread = CreateThread(NULL, 0, play_thread, NULL, 0, NULL);
-    SetWindowTextW(g_btn_play, L"⏸ 暫停");
-    if (g_out_fm) set_status(L"播放中（FM → %s）：%s", g_wave_dev_name, g_entries[idx].rel);
-    else set_status(L"播放中：%s", g_entries[idx].rel);
+    SetWindowTextW(g_btn_play, TR(S_PAUSE));
+    if (g_out_fm) set_status(TR(S_NOW_FM), g_wave_dev_name, g_entries[idx].rel);
+    else set_status(TR(S_NOW), g_entries[idx].rel);
     /* highlight in list if visible */
     for (int i = 0; i < g_view_count; i++)
         if (g_view[i] == idx) { SendMessageW(g_list, LB_SETCURSEL, i, 0); break; }
@@ -1502,9 +1595,9 @@ static void play_relative(int delta)
 
 static const wchar_t *loop_label(void)
 {
-    return g_loop_setting < 0 ? L"迴圈：無限" :
-           g_loop_setting == 0 ? L"迴圈：關" :
-           g_loop_setting == 1 ? L"迴圈：1次" : L"迴圈：2次";
+    return g_loop_setting < 0 ? TR(S_LOOP_INF) :
+           g_loop_setting == 0 ? TR(S_LOOP_OFF) :
+           g_loop_setting == 1 ? TR(S_LOOP_1) : TR(S_LOOP_2);
 }
 
 static void paint_panel(HDC hdc, RECT *rc)
@@ -1517,7 +1610,7 @@ static void paint_panel(HDC hdc, RECT *rc)
     SelectObject(hdc, g_font_big);
     SetTextColor(hdc, RGB(0, 255, 255));
     wchar_t line[1024];
-    _snwprintf(line, 1023, L"MMDSP  %s", g_now_title[0] ? g_now_title : L"（未播放）");
+    _snwprintf(line, 1023, L"MMDSP  %s", g_now_title[0] ? g_now_title : TR(S_NOT_PLAYING));
     TextOutW(hdc, 14, 8, line, (int)wcslen(line));
     SelectObject(hdc, g_font);
     SetTextColor(hdc, RGB(120, 220, 120));
@@ -1533,10 +1626,10 @@ static void paint_panel(HDC hdc, RECT *rc)
     }
     LeaveCriticalSection(&g_lock);
     double secs = bpm > 0 ? ticks / (bpm * 48.0) : 0;
-    _snwprintf(line, 1023, L"%s   BPM %.1f   %02d:%02d   通道 %d   %s%s",
-               g_now_file, bpm, (int)secs / 60, (int)secs % 60, tracks,
-               g_paused ? L"暫停" : g_playing ? L"播放中" : L"停止",
-               g_continuous ? L"・連續播放" : L"");
+    _snwprintf(line, 1023, L"%s   BPM %.1f   %02d:%02d   %s %d   %s%s",
+               g_now_file, bpm, (int)secs / 60, (int)secs % 60, TR(S_CHANNELS), tracks,
+               g_paused ? TR(S_PAUSED) : g_playing ? TR(S_PLAYING) : TR(S_STOPPED),
+               g_continuous ? TR(S_CONT_SUFFIX) : L"");
     TextOutW(hdc, 14, 44, line, (int)wcslen(line));
     /* channel meters: A-H FM, P-W PCM */
     static const char *note_names[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
@@ -1572,10 +1665,35 @@ static void paint_panel(HDC hdc, RECT *rc)
     }
     SetTextColor(hdc, RGB(90, 160, 90));
     SelectObject(hdc, g_font);
-    const wchar_t *hint = g_out_fm
-        ? L"A–H：FM 本機合成（MDX 自己的音色）    P–W：本機合成鼓    Enter 播放 / Space 暫停 / Esc 停止 / N 下一首 / P 上一首"
-        : L"A–H：FM → MIDI ch1–8    P–W：PCM 鼓 → ch10    Enter 播放 / Space 暫停 / Esc 停止 / N 下一首 / P 上一首";
+    const wchar_t *hint = g_out_fm ? TR(S_HINT_FM) : TR(S_HINT_MIDI);
     TextOutW(hdc, 14, 176, hint, (int)wcslen(hint));
+}
+
+
+static void apply_language(HWND hwnd)
+{
+    SetWindowTextW(hwnd, TR(S_TITLE));
+    SetWindowTextW(g_btn_play, g_playing ? (g_paused ? TR(S_RESUME) : TR(S_PAUSE)) : TR(S_PLAY));
+    SetWindowTextW(GetDlgItem(hwnd, ID_STOP), TR(S_STOP));
+    SetWindowTextW(GetDlgItem(hwnd, ID_PREV), TR(S_PREV));
+    SetWindowTextW(GetDlgItem(hwnd, ID_NEXT), TR(S_NEXT));
+    SetWindowTextW(g_btn_cont, TR(S_CONT));
+    SetWindowTextW(g_btn_loop, loop_label());
+    SetWindowTextW(GetDlgItem(hwnd, ID_RESCAN), TR(S_RESCAN));
+    SetWindowTextW(GetDlgItem(hwnd, ID_FOLDER), TR(S_FOLDER));
+    SendMessageW(g_filter, EM_SETCUEBANNER, TRUE, (LPARAM)TR(S_FILTER));
+    SetWindowTextW(GetDlgItem(hwnd, 201), TR(S_OUTPUT));
+    SetWindowTextW(g_radio_fm, TR(S_FM_LOCAL));
+    SetWindowTextW(g_btn_wave_test, TR(S_FM_TEST));
+    SetWindowTextW(GetDlgItem(hwnd, 200), TR(S_VOLUME));
+    if (g_wave_dev < 0) wcsncpy(g_wave_dev_name, TR(S_WAVE_DEFAULT), 127);
+    wave_fill_combo();
+    if (midiOutGetNumDevs() == 0) {
+        SendMessageW(g_midi_combo, CB_RESETCONTENT, 0, 0);
+        SendMessageW(g_midi_combo, CB_ADDSTRING, 0, (LPARAM)TR(S_NO_MIDI));
+        SendMessageW(g_midi_combo, CB_SETCURSEL, 0, 0);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void layout(HWND hwnd)
@@ -1605,7 +1723,9 @@ static void layout(HWND hwnd)
     MoveWindow(g_btn_wave_test, 650, ctrl_y + 40, 76, 26, TRUE);
     MoveWindow(GetDlgItem(hwnd, 200), 732, ctrl_y + 42, 36, 26, TRUE);
     MoveWindow(g_vol, 770, ctrl_y + 40, 110, 26, TRUE);
-    MoveWindow(g_status, 886, ctrl_y + 42, w - 894 > 80 ? w - 894 : 80, 26, TRUE);
+    MoveWindow(g_status, 886, ctrl_y + 42, w - 886 - 176 > 60 ? w - 886 - 176 : 60, 26, TRUE);
+    MoveWindow(GetDlgItem(hwnd, 202), w - 168, ctrl_y + 42, 62, 26, TRUE);
+    MoveWindow(g_lang_combo, w - 104, ctrl_y + 38, 96, 120, TRUE);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1622,19 +1742,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
             0, 0, 100, 100, hwnd, (HMENU)ID_LIST, NULL, NULL);
-        g_btn_play = CreateWindowW(L"BUTTON", L"▶ 播放", btn, 0,0,10,10, hwnd, (HMENU)ID_PLAY, NULL, NULL);
-        CreateWindowW(L"BUTTON", L"■ 停止", btn, 0,0,10,10, hwnd, (HMENU)ID_STOP, NULL, NULL);
-        CreateWindowW(L"BUTTON", L"⏮ 上一首", btn, 0,0,10,10, hwnd, (HMENU)ID_PREV, NULL, NULL);
-        CreateWindowW(L"BUTTON", L"⏭ 下一首", btn, 0,0,10,10, hwnd, (HMENU)ID_NEXT, NULL, NULL);
-        g_btn_cont = CreateWindowW(L"BUTTON", L"連續播放", btn | BS_AUTOCHECKBOX, 0,0,10,10, hwnd, (HMENU)ID_CONT, NULL, NULL);
+        g_btn_play = CreateWindowW(L"BUTTON", TR(S_PLAY), btn, 0,0,10,10, hwnd, (HMENU)ID_PLAY, NULL, NULL);
+        CreateWindowW(L"BUTTON", TR(S_STOP), btn, 0,0,10,10, hwnd, (HMENU)ID_STOP, NULL, NULL);
+        CreateWindowW(L"BUTTON", TR(S_PREV), btn, 0,0,10,10, hwnd, (HMENU)ID_PREV, NULL, NULL);
+        CreateWindowW(L"BUTTON", TR(S_NEXT), btn, 0,0,10,10, hwnd, (HMENU)ID_NEXT, NULL, NULL);
+        g_btn_cont = CreateWindowW(L"BUTTON", TR(S_CONT), btn | BS_AUTOCHECKBOX, 0,0,10,10, hwnd, (HMENU)ID_CONT, NULL, NULL);
         g_btn_loop = CreateWindowW(L"BUTTON", loop_label(), btn, 0,0,10,10, hwnd, (HMENU)ID_LOOP, NULL, NULL);
-        CreateWindowW(L"BUTTON", L"重新掃描", btn, 0,0,10,10, hwnd, (HMENU)ID_RESCAN, NULL, NULL);
-        CreateWindowW(L"BUTTON", L"開啟資料夾…", btn, 0,0,10,10, hwnd, (HMENU)ID_FOLDER, NULL, NULL);
+        CreateWindowW(L"BUTTON", TR(S_RESCAN), btn, 0,0,10,10, hwnd, (HMENU)ID_RESCAN, NULL, NULL);
+        CreateWindowW(L"BUTTON", TR(S_FOLDER), btn, 0,0,10,10, hwnd, (HMENU)ID_FOLDER, NULL, NULL);
         g_filter = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0,0,10,10, hwnd, (HMENU)ID_FILTER, NULL, NULL);
-        SendMessageW(g_filter, EM_SETCUEBANNER, TRUE, (LPARAM)L"篩選檔名／標題…");
-        CreateWindowW(L"STATIC", L"輸出：", WS_CHILD | WS_VISIBLE, 8,0,44,26, hwnd, (HMENU)201, NULL, NULL);
-        g_radio_fm = CreateWindowW(L"BUTTON", L"FM 本機合成",
+        SendMessageW(g_filter, EM_SETCUEBANNER, TRUE, (LPARAM)TR(S_FILTER));
+        CreateWindowW(L"STATIC", TR(S_OUTPUT), WS_CHILD | WS_VISIBLE, 8,0,44,26, hwnd, (HMENU)201, NULL, NULL);
+        g_radio_fm = CreateWindowW(L"BUTTON", TR(S_FM_LOCAL),
             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0,0,10,10, hwnd, (HMENU)ID_OUT_FM, NULL, NULL);
         g_radio_midi = CreateWindowW(L"BUTTON", L"MIDI",
             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0,0,10,10, hwnd, (HMENU)ID_OUT_MIDI, NULL, NULL);
@@ -1642,17 +1762,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,0,10,10, hwnd, (HMENU)ID_MIDI, NULL, NULL);
         g_wave_combo = CreateWindowW(L"COMBOBOX", L"",
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,0,10,10, hwnd, (HMENU)ID_WAVE, NULL, NULL);
-        g_btn_wave_test = CreateWindowW(L"BUTTON", L"FM測試音", btn, 0,0,10,10, hwnd, (HMENU)ID_WAVE_TEST, NULL, NULL);
-        CreateWindowW(L"STATIC", L"音量", WS_CHILD | WS_VISIBLE, 320,0,36,26, hwnd, (HMENU)200, NULL, NULL);
+        g_btn_wave_test = CreateWindowW(L"BUTTON", TR(S_FM_TEST), btn, 0,0,10,10, hwnd, (HMENU)ID_WAVE_TEST, NULL, NULL);
+        CreateWindowW(L"STATIC", TR(S_VOLUME), WS_CHILD | WS_VISIBLE, 320,0,36,26, hwnd, (HMENU)200, NULL, NULL);
         g_vol = CreateWindowW(TRACKBAR_CLASSW, L"",
             WS_CHILD | WS_VISIBLE | TBS_HORZ, 0,0,10,10, hwnd, (HMENU)ID_VOL, NULL, NULL);
         SendMessageW(g_vol, TBM_SETRANGE, TRUE, MAKELONG(0, 127));
         SendMessageW(g_vol, TBM_SETPOS, TRUE, g_player.master_vol);
         g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
                                  0,0,10,10, hwnd, (HMENU)ID_STATUS, NULL, NULL);
+        CreateWindowW(L"STATIC", L"Language:", WS_CHILD | WS_VISIBLE, 0,0,62,26, hwnd, (HMENU)202, NULL, NULL);
+        g_lang_combo = CreateWindowW(L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,0,10,10, hwnd, (HMENU)ID_LANG, NULL, NULL);
+        SendMessageW(g_lang_combo, CB_ADDSTRING, 0, (LPARAM)L"中文");
+        SendMessageW(g_lang_combo, CB_ADDSTRING, 0, (LPARAM)L"English");
+        SendMessageW(g_lang_combo, CB_ADDSTRING, 0, (LPARAM)L"日本語");
+        SendMessageW(g_lang_combo, CB_SETCURSEL, g_lang, 0);
         HWND kids[] = {g_list, g_btn_play, g_btn_cont, g_btn_loop, g_filter,
                        g_midi_combo, g_wave_combo, g_btn_wave_test, g_status, g_radio_fm, g_radio_midi,
-                       GetDlgItem(hwnd, 200), GetDlgItem(hwnd, 201)};
+                       GetDlgItem(hwnd, 200), GetDlgItem(hwnd, 201), GetDlgItem(hwnd, 202), g_lang_combo};
         for (size_t i = 0; i < sizeof(kids)/sizeof(kids[0]); i++)
             SendMessageW(kids[i], WM_SETFONT, (WPARAM)g_font, TRUE);
         for (int id = ID_STOP; id <= ID_FOLDER; id++) {
@@ -1705,10 +1832,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         InvalidateRect(hwnd, &panel, FALSE);
         return 0; }
     case WM_APP_SONG_END: {
-        SetWindowTextW(g_btn_play, L"▶ 播放");
+        SetWindowTextW(g_btn_play, TR(S_PLAY));
         InvalidateRect(hwnd, NULL, FALSE);
         if (g_continuous && g_view_count > 0) play_relative(1);
-        else set_status(L"播放結束。共 %d 個 MDX。", g_count);
+        else set_status(TR(S_ENDED), g_count);
         return 0; }
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wp;
@@ -1749,15 +1876,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     player_all_notes_off(&g_player);
                     LeaveCriticalSection(&g_lock);
                     if (g_wave) waveOutPause(g_wave);
-                    SetWindowTextW(g_btn_play, L"▶ 繼續");
+                    SetWindowTextW(g_btn_play, TR(S_RESUME));
                 } else {
                     if (g_wave && g_out_fm) waveOutRestart(g_wave);
-                    SetWindowTextW(g_btn_play, L"⏸ 暫停");
+                    SetWindowTextW(g_btn_play, TR(S_PAUSE));
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
             } else play_entry(selected_entry());
         }
-        else if (id == ID_STOP) { stop_playback(1); set_status(L"已停止。共 %d 個 MDX。", g_count);
+        else if (id == ID_STOP) { stop_playback(1); set_status(TR(S_STOPPED_N), g_count);
                                   InvalidateRect(hwnd, NULL, FALSE); }
         else if (id == ID_NEXT) play_relative(1);
         else if (id == ID_PREV) play_relative(-1);
@@ -1779,7 +1906,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == ID_FOLDER) {
             BROWSEINFOW bi; memset(&bi, 0, sizeof(bi));
             bi.hwndOwner = hwnd;
-            bi.lpszTitle = L"選擇 MDX 資料夾（子目錄全掃）";
+            bi.lpszTitle = TR(S_PICK_FOLDER);
             bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
             LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
             if (pidl) {
@@ -1794,9 +1921,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 MIDIOUTCAPSW caps;
                 if (midiOutGetDevCapsW(sel, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
                     WritePrivateProfileStringW(L"MMDSP", L"MidiDevice", caps.szPname, g_ini);
-                    set_status(L"MIDI 輸出：%s", caps.szPname);
+                    set_status(TR(S_MIDI_OUT), caps.szPname);
                 }
-            } else set_status(L"MIDI 裝置開啟失敗。");
+            } else set_status(TR(S_MIDI_FAIL));
         }
         else if (id == ID_WAVE && code == CBN_SELCHANGE) {
             int sel = (int)SendMessageW(g_wave_combo, CB_GETCURSEL, 0, 0);
@@ -1807,7 +1934,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_wave_dev = sel <= 0 ? -1 : sel - 1;
             if (g_wave_dev < 0) {
                 WritePrivateProfileStringW(L"MMDSP", L"WaveDevice", L"", g_ini);
-                wcsncpy(g_wave_dev_name, L"Windows 預設", 127);
+                wcsncpy(g_wave_dev_name, TR(S_WAVE_DEFAULT), 127);
             } else {
                 WAVEOUTCAPSW caps;
                 if (waveOutGetDevCapsW((UINT)g_wave_dev, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
@@ -1817,10 +1944,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             g_wave_dev_name[127] = 0;
             if (g_out_fm && wave_open() != 0)
-                set_status(L"FM 音效裝置開啟失敗，請換一個 FM音效裝置。");
+                set_status(TR(S_FM_DEV_FAIL));
             else
-                set_status(L"FM音效裝置：%s（按 FM測試音確認出聲）", g_wave_dev_name);
+                set_status(TR(S_WAVE_DEV_SET), g_wave_dev_name);
             if (was_fm_playing && cur >= 0) play_entry(cur);
+        }
+        else if (id == ID_LANG && code == CBN_SELCHANGE) {
+            int sel = (int)SendMessageW(g_lang_combo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel <= 2) {
+                g_lang = sel;
+                WritePrivateProfileStringW(L"MMDSP", L"Language",
+                    sel == 1 ? L"en" : sel == 2 ? L"ja" : L"zh", g_ini);
+                apply_language(hwnd);
+                set_status(TR(S_LANG_SET), g_count);
+            }
         }
         else if (id == ID_WAVE_TEST) wave_test_tone();
         else if (id == ID_OUT_FM) set_output(1, 1);
@@ -1869,6 +2006,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
     g_player.master_vol = GetPrivateProfileIntW(L"MMDSP", L"MasterVolume", 127, g_ini);
     if (g_player.master_vol < 0) g_player.master_vol = 0;
     if (g_player.master_vol > 127) g_player.master_vol = 127;
+    {
+        wchar_t lang[16] = L"";
+        GetPrivateProfileStringW(L"MMDSP", L"Language", L"zh", lang, 15, g_ini);
+        g_lang = !_wcsicmp(lang, L"en") ? 1 : !_wcsicmp(lang, L"ja") ? 2 : 0;
+    }
     load_ini_maps();
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
@@ -1881,7 +2023,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
     wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
     RegisterClassW(&wc);
     g_hwnd = CreateWindowExW(0, L"MMDSPMIDI",
-        L"MMDSP — MDX 播放器（FM 本機合成 / MIDI 輸出）",
+        TR(S_TITLE),
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 700,
         NULL, NULL, inst, NULL);
     if (!g_hwnd) return 1;
@@ -1924,7 +2066,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && GetFocus() != g_filter &&
-            GetFocus() != g_midi_combo) {
+            GetFocus() != g_midi_combo && GetFocus() != g_lang_combo &&
+            GetFocus() != g_wave_combo) {
             int handled = 1;
             switch (msg.wParam) {
             case VK_RETURN: play_entry(selected_entry()); break;

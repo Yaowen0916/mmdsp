@@ -10,8 +10,9 @@ during playback without restarting the song.
 
 Features: recursive folder scan, drag and drop, filter, continuous
 playback, loop count, per-channel status and level bars,
-ProgramMap / DrumMap in `MMDSP-MIDI.ini`, FM test tone and FM output
-device selection.
+ProgramMap / DrumMap in `MMDSP-MIDI.ini`, FM test tone, FM output
+device selection, and UI language switching between Traditional
+Chinese, English and Japanese (Language dropdown, saved to the ini).
 
 ## Bring your own files
 
