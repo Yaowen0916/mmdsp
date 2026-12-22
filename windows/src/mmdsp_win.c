@@ -1,4 +1,5 @@
-/* MMDSP for Windows (FM local synthesis / MIDI output, selectable)
+/* MMDSP for Windows (FM local synthesis / MIDI output, selectable;
+ * USB MIDI keyboard IN plays the local FM synth, or forwards to MIDI out)
  * Scan a folder tree for X68000 MDX files and play them either with a
  * self-written OPM-style 4-operator FM synth using the MDX file's own
  * voice data, or to a MIDI output (USB MIDI / Roland SC-8850).
@@ -334,13 +335,12 @@ static double fm_op_env_step(FmChan *c, int o, double ks_factor)
     }
     return st->env;
 }
-/* Render one FM channel sample (mono, before pan/gain). */
-static double fm_chan_sample(Player *p, int t)
+/* Render one FM voice sample (mono, before pan/gain).  Shared by the
+   MDX player channels and the MIDI keyboard voices. */
+static double fm_voice_sample(FmChan *c, double pitch_offset)
 {
-    FmChan *c = &p->fm.ch[t];
     if (!c->active) return 0;
-    Track *tr = &p->tr[t];
-    double freq = c->freq * pow(2.0, tr->pitch_offset / 12.0);
+    double freq = c->freq * pow(2.0, pitch_offset / 12.0);
     double ks_factor = pow(2.0, (c->note - 60) / 36.0);
     /* sequence order for algorithms: M1, C1, M2, C2 = file idx 0,2,1,3 */
     static const int seq[4] = {0, 2, 1, 3};
@@ -386,6 +386,10 @@ static double fm_chan_sample(Player *p, int t)
     for (int o = 0; o < 4; o++) if (c->op[o].stage != 4) alive = 1;
     if (!alive) c->active = 0;
     return y;
+}
+static double fm_chan_sample(Player *p, int t)
+{
+    return fm_voice_sample(&p->fm.ch[t], p->tr[t].pitch_offset);
 }
 static double fm_drum_sample(FmDrum *dr)
 {
@@ -448,8 +452,201 @@ static double fm_drum_sample(FmDrum *dr)
     if (dr->t > dur) dr->active = 0;
     return y * dr->amp;
 }
-/* Render stereo 16-bit frames. Master volume and fade applied here. */
-static void fm_render(Player *p, int16_t *out, int frames)
+
+/* ---- MIDI keyboard voices (USB MIDI IN -> local FM, or forward) ---- */
+#define KB_VOICES 16
+#define KB_PRESETS 4
+typedef struct {
+    int active, held, note, channel, vel;
+    unsigned long age;
+    double gain;
+    FmChan c;
+} KbVoice;
+typedef struct {
+    KbVoice v[KB_VOICES];
+    int preset;             /* 0 EP 1 Brass 2 Pad 3 Lead */
+    int sustain;            /* CC64 pedal down */
+    double bend_semi;       /* pitch bend, +-2 semitones */
+    unsigned long age_next;
+    int last_note, last_vel;
+    long note_ons;
+} KbState;
+
+static void kb_op(FmVoiceDef *v, int o, int mul, int tl, int ar,
+                  int d1r, int d1l, int d2r, int rr, int dt1)
+{
+    FmOpDef *op = &v->op[o];
+    op->mul = mul; op->tl = tl; op->ar = ar; op->d1r = d1r;
+    op->d1l = d1l; op->d2r = d2r; op->rr = rr; op->dt1 = dt1;
+    op->ks = 1; op->ame = 0; op->dt2 = 0;
+}
+/* Hand-written OPM-style presets.  Operator file order M1,M2,C1,C2.
+   Held notes sustain (d2r=0) except the EP, which decays gently. */
+static void kb_preset_voice(int preset, FmVoiceDef *v)
+{
+    memset(v, 0, sizeof(*v));
+    v->present = 1; v->slot = 15;
+    switch (preset & 3) {
+    case 0: /* FM E.Piano: two modulator->carrier pairs (con 4) */
+        v->con = 4; v->fl = 3;
+        kb_op(v, 0, 1, 26, 31, 16,  9, 3, 12, 0);   /* M1 */
+        kb_op(v, 1, 2, 34, 31, 20, 11, 4, 12, 0);   /* M2 octave shimmer */
+        kb_op(v, 2, 1,  2, 31, 10,  5, 2, 12, 0);   /* C1 */
+        kb_op(v, 3, 1, 10, 31, 12,  7, 3, 12, 0);   /* C2 */
+        break;
+    case 1: /* FM Brass: serial operators, soft attack, full sustain */
+        v->con = 0; v->fl = 4;
+        kb_op(v, 0, 1, 20, 27, 10, 4, 0, 12, 0);
+        kb_op(v, 1, 1, 24, 28, 10, 4, 0, 12, 0);
+        kb_op(v, 2, 1, 16, 28,  9, 3, 0, 12, 0);
+        kb_op(v, 3, 1,  0, 27,  8, 2, 0, 12, 0);
+        break;
+    case 2: /* FM Pad: one modulator, three detuned carriers (con 5) */
+        v->con = 5; v->fl = 1;
+        kb_op(v, 0, 1, 30, 22,  8, 4, 0, 8, 0);    /* M1 modulator */
+        kb_op(v, 1, 1,  6, 20,  7, 2, 0, 8, 5);    /* M2 carrier -4 cents */
+        kb_op(v, 2, 1, 10, 20,  7, 2, 0, 8, 1);    /* C1 carrier +4 cents */
+        kb_op(v, 3, 1,  2, 20,  7, 2, 0, 8, 0);    /* C2 carrier */
+        break;
+    default: /* FM Lead: bright, fast attack, full sustain */
+        v->con = 2; v->fl = 5;
+        kb_op(v, 0, 1, 22, 31, 12, 5, 0, 13, 0);
+        kb_op(v, 1, 2, 28, 31, 14, 7, 0, 13, 0);
+        kb_op(v, 2, 1, 20, 31, 12, 5, 0, 13, 0);
+        kb_op(v, 3, 1,  0, 31, 10, 2, 0, 13, 0);
+        break;
+    }
+}
+static void kb_init(KbState *k)
+{
+    memset(k, 0, sizeof(*k));
+    k->preset = 0; k->last_note = -1;
+}
+static void kb_voice_release(KbVoice *v)
+{
+    if (v->active && !v->c.released) {
+        v->c.released = 1;
+        for (int o = 0; o < 4; o++) v->c.op[o].stage = 3;
+    }
+}
+static void kb_note_off(KbState *k, int channel, int note);
+static void kb_note_on(KbState *k, int channel, int note, int vel)
+{
+    if (vel <= 0) { /* note-on velocity 0 is note-off */
+        kb_note_off(k, channel, note);
+        return;
+    }
+    fm_init_tables();
+    KbVoice *pick = NULL;
+    for (int i = 0; i < KB_VOICES; i++)
+        if (k->v[i].active && k->v[i].note == note && k->v[i].channel == channel)
+            pick = &k->v[i];
+    if (!pick)
+        for (int i = 0; i < KB_VOICES; i++)
+            if (!k->v[i].active) { pick = &k->v[i]; break; }
+    if (!pick) { /* steal the oldest released voice, else the oldest */
+        unsigned long best = ~0UL;
+        for (int i = 0; i < KB_VOICES; i++)
+            if (k->v[i].c.released && k->v[i].age < best) { best = k->v[i].age; pick = &k->v[i]; }
+        if (!pick) {
+            best = ~0UL;
+            for (int i = 0; i < KB_VOICES; i++)
+                if (k->v[i].age < best) { best = k->v[i].age; pick = &k->v[i]; }
+        }
+    }
+    memset(pick, 0, sizeof(*pick));
+    pick->active = 1; pick->held = 1;
+    pick->note = note; pick->channel = channel; pick->vel = vel;
+    pick->age = ++k->age_next;
+    pick->gain = 0.50 * pow(vel / 127.0, 1.4);   /* velocity -> volume */
+    kb_preset_voice(k->preset, &pick->c.v);
+    pick->c.active = 1; pick->c.released = 0; pick->c.note = note;
+    pick->c.freq = 440.0 * pow(2.0, (note - 69) / 12.0);
+    k->last_note = note; k->last_vel = vel; k->note_ons++;
+}
+static void kb_note_off(KbState *k, int channel, int note)
+{
+    for (int i = 0; i < KB_VOICES; i++) {
+        KbVoice *v = &k->v[i];
+        if (v->active && v->note == note && v->channel == channel) {
+            v->held = 0;
+            if (!k->sustain) kb_voice_release(v);  /* pedal holds it */
+        }
+    }
+}
+static void kb_all_off(KbState *k)
+{
+    k->sustain = 0; k->bend_semi = 0;
+    for (int i = 0; i < KB_VOICES; i++) {
+        k->v[i].held = 0;
+        kb_voice_release(&k->v[i]);
+    }
+}
+static double kb_sample(KbState *k)
+{
+    double y = 0;
+    for (int i = 0; i < KB_VOICES; i++) {
+        KbVoice *v = &k->v[i];
+        if (!v->active) continue;
+        y += fm_voice_sample(&v->c, k->bend_semi) * v->gain;
+        if (!v->c.active) v->active = 0;
+    }
+    return y;
+}
+/* Route one incoming channel message.  FM mode plays it locally;
+   MIDI mode forwards it unchanged to the selected MIDI output
+   (SC-8850 / MT-32).  Returns 1 on note-on (for the UI note label). */
+static int kb_route(KbState *k, int out_fm, int status, int d1, int d2,
+                    MidiFn fwd, void *fwd_ctx)
+{
+    int type = status & 0xf0, channel = status & 0x0f;
+    if (!out_fm) {
+        if (fwd && type >= 0x80 && type <= 0xe0)
+            fwd(fwd_ctx, status, d1 & 0x7f, d2 & 0x7f);
+        if (type == 0x90 && d2 > 0) {
+            k->last_note = d1; k->last_vel = d2; k->note_ons++;
+            return 1;
+        }
+        return 0;
+    }
+    switch (type) {
+    case 0x90: kb_note_on(k, channel, d1, d2); return d2 > 0;
+    case 0x80: kb_note_off(k, channel, d1); return 0;
+    case 0xb0:
+        if (d1 == 64) {                     /* sustain pedal */
+            int down = d2 >= 64;
+            if (k->sustain && !down)
+                for (int i = 0; i < KB_VOICES; i++)
+                    if (k->v[i].active && !k->v[i].held)
+                        kb_voice_release(&k->v[i]);
+            k->sustain = down;
+        } else if (d1 == 120 || d1 == 123) kb_all_off(k);
+        return 0;
+    case 0xe0: {                            /* pitch bend +-2 semitones */
+        int v = ((d2 & 0x7f) << 7) | (d1 & 0x7f);
+        k->bend_semi = (v - 8192) / 8192.0 * 2.0;
+        return 0; }
+    case 0xc0:                              /* program 0..3 = FM preset */
+        if (d1 < KB_PRESETS) k->preset = d1;
+        return 0;
+    default: return 0;
+    }
+}
+/* Keyboard-only render (no MDX playing): stereo 16-bit, tanh limited. */
+static void kb_render(KbState *k, int16_t *out, int frames, int master_vol)
+{
+    fm_init_tables();
+    double master = master_vol / 127.0;
+    for (int i = 0; i < frames; i++) {
+        double y = tanh(kb_sample(k) * master * 0.9);
+        out[i * 2] = out[i * 2 + 1] = (int16_t)(y * 30000);
+    }
+}
+
+/* Render stereo 16-bit frames. Master volume and fade applied here.
+   Keyboard voices (kb, may be NULL) mix in before the limiter, so
+   playing along with an MDX in FM mode works too. */
+static void fm_render_kb(Player *p, KbState *kb, int16_t *out, int frames)
 {
     fm_init_tables();
     double master = p->master_vol / 127.0;
@@ -469,11 +666,19 @@ static void fm_render(Player *p, int16_t *out, int frames)
         double dr = 0;
         for (int d = 0; d < 16; d++) dr += fm_drum_sample(&p->fm.drum[d]);
         l += dr * 0.40; r += dr * 0.40;
+        if (kb) { double ky = kb_sample(kb); l += ky; r += ky; }
         double sl = tanh(l * master * 0.9), sr = tanh(r * master * 0.9);
         out[i * 2]     = (int16_t)(sl * 30000);
         out[i * 2 + 1] = (int16_t)(sr * 30000);
     }
 }
+
+#ifdef FMRENDER
+static void fm_render(Player *p, int16_t *out, int frames)
+{
+    fm_render_kb(p, NULL, out, frames);
+}
+#endif
 
 static void send_bend(Player *p, int t, int force)
 {
@@ -859,10 +1064,13 @@ static void player_tick(Player *p)
 
 #define WM_APP_SONG_END (WM_APP + 1)
 #define WM_APP_TICKUI   (WM_APP + 2)
+#define WM_APP_KBNOTE   (WM_APP + 3)
 enum {
     ID_LIST = 100, ID_PLAY, ID_STOP, ID_PREV, ID_NEXT, ID_CONT, ID_LOOP,
     ID_RESCAN, ID_FOLDER, ID_MIDI, ID_FILTER, ID_VOL, ID_STATUS,
-    ID_OUT_FM, ID_OUT_MIDI, ID_WAVE, ID_WAVE_TEST, ID_LANG
+    ID_OUT_FM, ID_OUT_MIDI, ID_OUT_MT32, ID_WAVE, ID_WAVE_TEST, ID_LANG,
+    ID_KB_IN, ID_KB_PRESET, ID_KB_REFRESH,
+    ID_KB_OUT_FM, ID_KB_OUT_MIDI, ID_KB_OUT_MT32
 };
 
 typedef struct {
@@ -874,12 +1082,19 @@ typedef struct {
 } Entry;
 
 static HWND g_hwnd, g_list, g_status, g_midi_combo, g_filter, g_vol;
-static HWND g_btn_play, g_btn_cont, g_btn_loop, g_radio_fm, g_radio_midi;
+static HWND g_btn_play, g_btn_cont, g_btn_loop, g_radio_fm, g_radio_midi, g_radio_mt32;
 static HWND g_wave_combo, g_btn_wave_test, g_lang_combo;
-static int g_out_fm = 0;            /* 0 = MIDI, 1 = FM local synthesis */
+static HWND g_kb_combo, g_kb_preset_combo, g_kb_note_label;
+static HWND g_kb_radio_fm, g_kb_radio_midi, g_kb_radio_mt32;
+static HWND g_device_label, g_rom_label, g_kb_detail_label;
+static RECT g_zone_output, g_zone_kb, g_zone_status;
+static int g_out_fm = 0;            /* 1 = FM local synthesis */
+static int g_out_mode = 0;          /* MDX: 0 = MIDI, 1 = FM, 2 = MT-32 ROM */
+static int g_kb_mode = 0;           /* keyboard sound, independent of MDX output */
+static HANDLE g_mt32_pipe = NULL, g_mt32_proc = NULL;
 /* waveOut for FM mode */
-#define WAVE_BUFS 4
-#define WAVE_FRAMES 1024
+#define WAVE_BUFS 3
+#define WAVE_FRAMES 512   /* ~12ms per buffer: low keyboard latency */
 static HWAVEOUT g_wave = NULL;
 static WAVEHDR g_wave_hdr[WAVE_BUFS];
 static int16_t g_wave_data[WAVE_BUFS][WAVE_FRAMES * 2];
@@ -897,6 +1112,21 @@ static wchar_t g_ini[MAX_PATH] = L"";
 static HMIDIOUT g_midi_out = NULL;
 static int g_midi_dev = -1;
 static Player g_player;
+/* USB MIDI keyboard IN */
+static KbState g_kb;
+static HMIDIIN g_midi_in = NULL;
+static int g_kb_dev = -1;
+static wchar_t g_kb_dev_name[128] = L"";
+static HANDLE g_kb_thread = NULL;
+static volatile int g_kb_stop = 0;
+static volatile DWORD g_kb_pump_hold_until = 0;
+static CRITICAL_SECTION g_wave_lock;
+typedef struct { uint8_t st, d1, d2; } KbEvent;
+static KbEvent g_kb_queue[256];
+static volatile LONG g_kb_q_head = 0, g_kb_q_tail = 0;
+static int wave_open(void);
+static void update_lower_ui(void);
+static void set_kb_output(int mode, int announce);
 static CRITICAL_SECTION g_lock;
 static HANDLE g_thread = NULL;
 static volatile int g_playing = 0, g_paused = 0, g_stop_thread = 0;
@@ -919,10 +1149,17 @@ enum {
     S_FM_DEV_FAIL, S_TEST_FAIL, S_TEST_SENT, S_FM_OPEN_FAIL, S_OUT_FM,
     S_OUT_MIDI, S_NO_MIDI_OUT, S_OPEN_FAIL, S_BAD_SIZE, S_NOT_MDX,
     S_NOW_FM, S_NOW, S_ENDED, S_STOPPED_N, S_PICK_FOLDER, S_MIDI_OUT,
-    S_WAVE_DEV_SET, S_LANG_SET, S_COUNT
+    S_WAVE_DEV_SET, S_LANG_SET, S_KB_IN, S_KB_OFF_ITEM, S_KB_PRESET,
+    S_KB_REFRESH, S_KB_READY_FM, S_KB_READY_MIDI, S_KB_NONE_READY,
+    S_KB_ON_FM, S_KB_ON_MIDI, S_KB_FAIL, S_KB_OFF, S_KB_PRESET_SET,
+    S_MT32_LOCAL, S_OUT_MT32, S_MT32_MISSING, S_HINT_MT32, S_NOW_MT32,
+    S_KB_READY_MT32, S_KB_ON_MT32,
+    S_ZONE_OUTPUT, S_ZONE_KB, S_ZONE_STATUS, S_KB_DEST, S_KB_DEST_FM,
+    S_MIDI_HW, S_ROM_STATUS, S_ROM_FOUND, S_ROM_MISSING_SHORT,
+    S_KB_DETAIL_MIDI, S_KB_DEST_SET, S_COUNT
 };
 static const wchar_t *const g_str[S_COUNT][3] = {
- {L"MMDSP — MDX 播放器（FM 本機合成 / MIDI 輸出）", L"MMDSP — MDX Player (local FM / MIDI out)", L"MMDSP — MDXプレーヤー（FMローカル合成 / MIDI出力）"},
+ {L"MMDSP — MDX 播放器（FM / MIDI / 鍵盤 IN）", L"MMDSP — MDX Player (FM / MIDI / Keyboard IN)", L"MMDSP — MDXプレーヤー（FM / MIDI / 鍵盤IN）"},
  {L"▶ 播放", L"▶ Play", L"▶ 再生"},
  {L"⏸ 暫停", L"⏸ Pause", L"⏸ 一時停止"},
  {L"▶ 繼續", L"▶ Resume", L"▶ 再開"},
@@ -947,12 +1184,12 @@ static const wchar_t *const g_str[S_COUNT][3] = {
  {L"播放中", L"Playing", L"再生中"},
  {L"停止", L"Stopped", L"停止"},
  {L"・連續播放", L" · continuous", L"・連続再生"},
- {L"A–H：FM 本機合成（MDX 自己的音色）    P–W：本機合成鼓    Enter 播放 / Space 暫停 / Esc 停止 / N 下一首 / P 上一首",
-  L"A–H: local FM (MDX voices)    P–W: local drums    Enter play / Space pause / Esc stop / N next / P prev",
-  L"A–H：FMローカル合成（MDX音色）    P–W：ローカルドラム    Enter 再生 / Space 一時停止 / Esc 停止 / N 次へ / P 前へ"},
- {L"A–H：FM → MIDI ch1–8    P–W：PCM 鼓 → ch10    Enter 播放 / Space 暫停 / Esc 停止 / N 下一首 / P 上一首",
-  L"A–H: FM → MIDI ch1–8    P–W: PCM drums → ch10    Enter play / Space pause / Esc stop / N next / P prev",
-  L"A–H：FM → MIDI ch1–8    P–W：PCMドラム → ch10    Enter 再生 / Space 一時停止 / Esc 停止 / N 次へ / P 前へ"},
+ {L"A–H：FM 本機合成（MDX 音色）  P–W：合成鼓  Enter 播放 / Space 暫停 / Esc 停止",
+  L"A-H: local FM (MDX voices)  P-W: drums  Enter play / Space pause / Esc stop",
+  L"A–H：FMローカル合成（MDX音色）  P–W：ドラム  Enter 再生 / Space 一時停止 / Esc 停止"},
+ {L"A–H：FM → MIDI ch1–8  P–W：PCM 鼓 → ch10  Enter 播放 / Space 暫停 / Esc 停止",
+  L"A-H: FM -> MIDI ch1-8  P-W: PCM drums -> ch10  Enter play / Space pause / Esc stop",
+  L"A–H：FM → MIDI ch1–8  P–W：PCMドラム → ch10  Enter 再生 / Space 一時停止 / Esc 停止"},
  {L"掃描中：%s …", L"Scanning: %s …", L"スキャン中：%s …"},
  {L"%s — 共 %d 個 MDX（子目錄全掃）。雙擊或 Enter 播放，Space 暫停，Esc 停止。",
   L"%s — %d MDX files (all subfolders). Double-click or Enter to play, Space pause, Esc stop.",
@@ -995,13 +1232,129 @@ static const wchar_t *const g_str[S_COUNT][3] = {
   L"FM audio device: %s (use FM test to check sound)",
   L"FM音声デバイス：%s（FMテスト音で確認）"},
  {L"語言：中文。共 %d 個 MDX。", L"Language: English. %d MDX files.", L"言語：日本語。MDX %d件。"},
+ {L"鍵盤 IN：", L"Keyboard IN:", L"鍵盤IN："},
+ {L"不使用", L"Off", L"使わない"},
+ {L"FM 音色：", L"FM voice:", L"FM音色："},
+ {L"整理", L"Refresh", L"更新"},
+ {L"接上鍵盤按鍵試試（FM 發聲）", L"Play the keyboard (FM sound)", L"鍵盤を弾いてください（FM発音）"},
+ {L"接上鍵盤按鍵試試（轉發 MIDI 輸出）", L"Play the keyboard (forward to MIDI out)", L"鍵盤を弾いてください（MIDI出力へ転送）"},
+ {L"選鍵盤 IN 裝置後按鍵發聲", L"Pick a Keyboard IN device, then play", L"鍵盤INデバイスを選んで弾いてください"},
+ {L"鍵盤 IN：%s → FM 本機合成，按鍵發聲。延音踏板、Pitch Bend 可用。", L"Keyboard IN: %s -> local FM. Play! Sustain pedal and pitch bend work.", L"鍵盤IN：%s → FMローカル合成。弾いてください。サステインペダル／ピッチベンド対応。"},
+ {L"鍵盤 IN：%s → MIDI 輸出轉發（SC-8850 / MT-32），按鍵發聲。", L"Keyboard IN: %s -> forwarded to MIDI out (SC-8850 / MT-32). Play!", L"鍵盤IN：%s → MIDI出力へ転送（SC-8850 / MT-32）。弾いてください。"},
+ {L"鍵盤 IN 裝置開啟失敗，請換一個裝置或按整理。", L"Could not open Keyboard IN device; pick another or Refresh.", L"鍵盤INデバイスを開けません。別のデバイスを選ぶか更新してください。"},
+ {L"鍵盤 IN：不使用。", L"Keyboard IN: off.", L"鍵盤IN：使わない。"},
+ {L"FM 音色：%s（下一個音開始生效）", L"FM voice: %s (from the next note)", L"FM音色：%s（次の音から）"},
+ {L"MT-32 模擬", L"MT-32 (ROM)", L"MT-32エミュ"},
+ {L"輸出：MT-32 模擬（ROM 在 rom\\mt32）。", L"Output: MT-32 emulation (ROMs in rom\\mt32).", L"出力：MT-32エミュ（ROMは rom\\mt32）。"},
+ {L"MT-32 ROM 沒找到：請把自備 MT32_CONTROL.ROM 與 MT32_PCM.ROM 放到 exe 旁 rom\\mt32\\，先退回 FM。", L"MT-32 ROMs not found: put your MT32_CONTROL.ROM and MT32_PCM.ROM in rom\\mt32\\ beside the exe. Falling back to FM.", L"MT-32 ROMが見つかりません。自備の MT32_CONTROL.ROM と MT32_PCM.ROM を exe の隣の rom\\mt32\\ に置いてください。FMに戻ります。"},
+ {L"A–H：FM → MT-32 ch2–9  P–W：鼓 → ch10  Enter 播放 / Space 暫停 / Esc 停止",
+  L"A-H: FM -> MT-32 ch2-9  P-W: drums -> ch10  Enter play / Space pause / Esc stop",
+  L"A–H：FM → MT-32 ch2–9  P–W：ドラム → ch10  Enter 再生 / Space 一時停止 / Esc 停止"},
+ {L"播放中（MT-32）：%s", L"Playing (MT-32): %s", L"再生中（MT-32）：%s"},
+ {L"接上鍵盤按鍵試試（MT-32 發聲）", L"Play the keyboard (MT-32 sound)", L"鍵盤を弾いてください（MT-32発音）"},
+ {L"鍵盤 IN：%s → MT-32 模擬，按鍵發聲。", L"Keyboard IN: %s -> MT-32 emulation. Play!", L"鍵盤IN：%s → MT-32エミュ。弾いてください。"},
+ {L"播放輸出（MDX）", L"Playback output (MDX)", L"再生出力（MDX）"},
+ {L"USB 鍵盤演奏", L"USB keyboard", L"USB鍵盤演奏"},
+ {L"音量與狀態", L"Volume & status", L"音量と状態"},
+ {L"鍵盤音源：", L"Keyboard sound:", L"鍵盤音源："},
+ {L"FM 音色", L"FM voice", L"FM音色"},
+ {L"MIDI 硬體", L"MIDI hardware", L"MIDIハード"},
+ {L"ROM 狀態：", L"ROM status:", L"ROM状態："},
+ {L"ROM 已找到（rom\\mt32）", L"ROMs found (rom\\mt32)", L"ROMあり（rom\\mt32）"},
+ {L"ROM 未找到，請放 rom\\mt32", L"ROMs missing; put them in rom\\mt32", L"ROMなし。rom\\mt32 に置いてください"},
+ {L"送到 MIDI OUT：%s", L"To MIDI OUT: %s", L"MIDI OUTへ：%s"},
+ {L"鍵盤音源：%s", L"Keyboard sound: %s", L"鍵盤音源：%s"},
+};
+static const wchar_t *const g_kb_preset_names[KB_PRESETS][3] = {
+ {L"FM 電鋼琴", L"FM E.Piano", L"FMエレピ"},
+ {L"FM 銅管", L"FM Brass", L"FMブラス"},
+ {L"FM 弦樂墊", L"FM Pad", L"FMパッド"},
+ {L"FM 主奏", L"FM Lead", L"FMリード"},
 };
 #define TR(id) (g_str[id][g_lang])
 
 
+/* ---- MT-32 emulation bridge (munt_oxide via mt32synth.exe) ----
+   ROMs are player-supplied in rom\mt32 beside the exe, never bundled.
+   Missing ROM only prompts and falls back to FM. */
+static int mt32_check_roms(wchar_t *dir_out, size_t dir_cap)
+{
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH - 1);
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (slash) *slash = 0;
+    wchar_t dir[MAX_PATH];
+    _snwprintf(dir, MAX_PATH - 1, L"%s\\rom\\mt32", exe);
+    if (dir_out) wcsncpy(dir_out, dir, dir_cap - 1);
+    wchar_t path[MAX_PATH];
+    _snwprintf(path, MAX_PATH - 1, L"%s\\MT32_CONTROL.ROM", dir);
+    int control = GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+    _snwprintf(path, MAX_PATH - 1, L"%s\\MT32_PCM.ROM", dir);
+    int pcm = GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+    return control && pcm;
+}
+static void mt32_bridge_stop(void)
+{
+    if (g_mt32_pipe) { CloseHandle(g_mt32_pipe); g_mt32_pipe = NULL; }
+    if (g_mt32_proc) {
+        if (WaitForSingleObject(g_mt32_proc, 300) != WAIT_OBJECT_0)
+            TerminateProcess(g_mt32_proc, 0);
+        CloseHandle(g_mt32_proc); g_mt32_proc = NULL;
+    }
+}
+static int mt32_bridge_start(void)
+{
+    if (g_mt32_pipe && g_mt32_proc &&
+        WaitForSingleObject(g_mt32_proc, 0) == WAIT_TIMEOUT) return 1;
+    mt32_bridge_stop();
+    wchar_t rom_dir[MAX_PATH] = L"";
+    if (!mt32_check_roms(rom_dir, MAX_PATH)) return 0;
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH - 1);
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (slash) *slash = 0;
+    wchar_t synth[MAX_PATH], cmd[1200];
+    _snwprintf(synth, MAX_PATH - 1, L"%s\\mt32synth.exe", exe);
+    if (GetFileAttributesW(synth) == INVALID_FILE_ATTRIBUTES) return 0;
+    _snwprintf(cmd, 1199, L"\"%s\" --rom-dir \"%s\"", synth, rom_dir);
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
+    SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, NULL);
+    STARTUPINFOW si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = rd; si.hStdOutput = nul; si.hStdError = nul;
+    PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(rd);
+    if (nul && nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(wr); return 0; }
+    CloseHandle(pi.hThread);
+    if (WaitForSingleObject(pi.hProcess, 300) != WAIT_TIMEOUT) {
+        CloseHandle(wr); CloseHandle(pi.hProcess);
+        return 0;   /* ROM pair rejected: caller falls back to FM */
+    }
+    g_mt32_pipe = wr; g_mt32_proc = pi.hProcess;
+    return 1;
+}
 static void midi_cb(void *ctx, int status, int d1, int d2)
 {
     (void)ctx;
+    if (g_out_mode == 2) {
+        if (!g_mt32_pipe) return;
+        int type = status & 0xf0, ch = status & 0x0f;
+        /* MT-32 parts 1-8 listen on ch2-9, rhythm on ch10:
+           MDX FM tracks ch1-8 shift +1, drums ch10 stay. */
+        if (ch < 8) ch += 1;
+        BYTE b[3] = {(BYTE)(type | ch), (BYTE)(d1 & 0x7f), (BYTE)(d2 & 0x7f)};
+        int n = (type == 0xC0 || type == 0xD0) ? 2 : 3;
+        DWORD wr = 0;
+        WriteFile(g_mt32_pipe, b, n, &wr, NULL);
+        return;
+    }
     if (g_midi_out) {
         DWORD msg = (DWORD)(status & 0xff) | ((DWORD)(d1 & 0x7f) << 8) | ((DWORD)(d2 & 0x7f) << 16);
         midiOutShortMsg(g_midi_out, msg);
@@ -1232,6 +1585,275 @@ static void midi_fill_combo(void)
         set_status(TR(S_MIDI_FAIL));
 }
 
+
+/* ---- USB MIDI keyboard IN device ---- */
+static void kb_update_label_idle(void)
+{
+    if (!g_kb_note_label) return;
+    SetWindowTextW(g_kb_note_label,
+        g_kb_dev < 0 ? TR(S_KB_NONE_READY) :
+        g_kb_mode == 2 ? TR(S_KB_READY_MT32) : g_kb_mode == 1 ? TR(S_KB_READY_FM) : TR(S_KB_READY_MIDI));
+}
+static void kb_announce(void)
+{
+    if (g_kb_dev < 0) set_status(TR(S_KB_OFF));
+    else if (g_kb_mode == 2) set_status(TR(S_KB_ON_MT32), g_kb_dev_name);
+    else if (g_kb_mode == 1) set_status(TR(S_KB_ON_FM), g_kb_dev_name);
+    else set_status(TR(S_KB_ON_MIDI), g_kb_dev_name);
+    kb_update_label_idle();
+}
+static void CALLBACK kb_midi_in_cb(HMIDIIN hmi, UINT msg, DWORD_PTR inst,
+                                   DWORD_PTR p1, DWORD_PTR p2)
+{
+    (void)hmi; (void)inst; (void)p2;
+    if (msg != MIM_DATA) return;
+    /* WinMM callback: only enqueue.  The service thread routes the
+       event (FM synth or MIDI-out forward) within about a millisecond. */
+    LONG tail = g_kb_q_tail;
+    LONG next = (tail + 1) & 255;
+    if (next == g_kb_q_head) return;            /* full: drop */
+    g_kb_queue[tail].st = (uint8_t)(p1 & 0xff);
+    g_kb_queue[tail].d1 = (uint8_t)((p1 >> 8) & 0x7f);
+    g_kb_queue[tail].d2 = (uint8_t)((p1 >> 16) & 0x7f);
+    InterlockedExchange(&g_kb_q_tail, next);
+}
+static void kb_close_in(void)
+{
+    if (g_midi_in) {
+        midiInStop(g_midi_in);
+        midiInReset(g_midi_in);
+        midiInClose(g_midi_in);
+        g_midi_in = NULL;
+    }
+    EnterCriticalSection(&g_lock);
+    kb_all_off(&g_kb);
+    LeaveCriticalSection(&g_lock);
+}
+static int kb_open_in(int dev, int save)
+{
+    kb_close_in();
+    g_kb_dev = -1;
+    g_kb_dev_name[0] = 0;
+    if (dev < 0) {
+        if (save) WritePrivateProfileStringW(L"MMDSP", L"MidiInDevice", L"OFF", g_ini);
+        return 0;
+    }
+    MIDIINCAPSW caps;
+    if (midiInGetDevCapsW(dev, &caps, sizeof(caps)) != MMSYSERR_NOERROR)
+        return -1;
+    if (midiInOpen(&g_midi_in, dev, (DWORD_PTR)kb_midi_in_cb, 0,
+                   CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
+        g_midi_in = NULL;
+        return -1;
+    }
+    midiInStart(g_midi_in);
+    g_kb_dev = dev;
+    wcsncpy(g_kb_dev_name, caps.szPname, 127);
+    g_kb_dev_name[127] = 0;
+    if (save) WritePrivateProfileStringW(L"MMDSP", L"MidiInDevice", caps.szPname, g_ini);
+    if (g_kb_mode == 1) wave_open();   /* ready to sound immediately */
+    return 0;
+}
+/* Combo index 0 = Off, devices follow.  reopen=0 only rebuilds the
+   list (language switch) without touching the open device. */
+static void kb_fill_combo(int reopen, int announce)
+{
+    SendMessageW(g_kb_combo, CB_RESETCONTENT, 0, 0);
+    SendMessageW(g_kb_combo, CB_ADDSTRING, 0, (LPARAM)TR(S_KB_OFF_ITEM));
+    UINT n = midiInGetNumDevs();
+    wchar_t saved[256] = L"";
+    GetPrivateProfileStringW(L"MMDSP", L"MidiInDevice", L"", saved, 255, g_ini);
+    int pick = -1, prefer = -1;
+    for (UINT i = 0; i < n; i++) {
+        MIDIINCAPSW caps;
+        if (midiInGetDevCapsW(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
+        SendMessageW(g_kb_combo, CB_ADDSTRING, 0, (LPARAM)caps.szPname);
+        if (saved[0] && _wcsicmp(saved, L"OFF") && !_wcsicmp(caps.szPname, saved))
+            pick = (int)i;
+        if (prefer < 0 && (wcsstr(caps.szPname, L"USB") ||
+                           wcsstr(caps.szPname, L"Keyboard") ||
+                           wcsstr(caps.szPname, L"Keystation") ||
+                           wcsstr(caps.szPname, L"MIDI")))
+            prefer = (int)i;
+    }
+    if (!reopen) {
+        SendMessageW(g_kb_combo, CB_SETCURSEL, g_kb_dev + 1, 0);
+        kb_update_label_idle();
+        return;
+    }
+    int dev;
+    if (saved[0] && !_wcsicmp(saved, L"OFF")) dev = -1;      /* user chose Off */
+    else if (pick >= 0) dev = pick;                          /* remembered */
+    else if (n > 0) dev = prefer >= 0 ? prefer : 0;          /* plug and play */
+    else dev = -1;
+    SendMessageW(g_kb_combo, CB_SETCURSEL, dev + 1, 0);
+    if (kb_open_in(dev, 0) != 0) {
+        SendMessageW(g_kb_combo, CB_SETCURSEL, 0, 0);
+        if (announce) set_status(TR(S_KB_FAIL));
+        kb_update_label_idle();
+    } else if (announce && dev >= 0) kb_announce();
+    else kb_update_label_idle();
+}
+static void kb_preset_fill_combo(void)
+{
+    SendMessageW(g_kb_preset_combo, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < KB_PRESETS; i++)
+        SendMessageW(g_kb_preset_combo, CB_ADDSTRING, 0,
+                     (LPARAM)g_kb_preset_names[i][g_lang]);
+    SendMessageW(g_kb_preset_combo, CB_SETCURSEL, g_kb.preset, 0);
+}
+
+/* Keyboard destination is independent of the MDX playback output:
+   FM presets, MIDI hardware forwarding, or MT-32 ROM emulation. */
+static void kb_forward_for_mode(int mode, int status, int d1, int d2)
+{
+    if (mode == 2) {
+        if (!g_mt32_pipe) return;
+        int type = status & 0xf0, ch = status & 0x0f;
+        if (ch < 8) ch += 1;            /* keyboard ch1 -> MT-32 part 1 (ch2) */
+        BYTE b[3] = {(BYTE)(type | ch), (BYTE)(d1 & 0x7f), (BYTE)(d2 & 0x7f)};
+        int n = (type == 0xC0 || type == 0xD0) ? 2 : 3;
+        DWORD wr = 0;
+        WriteFile(g_mt32_pipe, b, n, &wr, NULL);
+    } else if (mode == 0 && g_midi_out) {
+        DWORD msg = (DWORD)(status & 0xff) | ((DWORD)(d1 & 0x7f) << 8) |
+                    ((DWORD)(d2 & 0x7f) << 16);
+        midiOutShortMsg(g_midi_out, msg);
+    }
+}
+static void kb_forward_cb(void *ctx, int status, int d1, int d2)
+{
+    (void)ctx;
+    kb_forward_for_mode(g_kb_mode, status, d1, d2);
+}
+static const wchar_t *kb_mode_name(int mode)
+{
+    return mode == 2 ? L"MT-32 ROM" : mode == 1 ? TR(S_KB_DEST_FM) : TR(S_MIDI_HW);
+}
+/* Show only the controls that belong to the selected routes, so the
+   lower GUI reads as three zones instead of one crowded row. */
+static void update_lower_ui(void)
+{
+    if (!g_hwnd) return;
+    if (g_wave_combo) ShowWindow(g_wave_combo, g_out_mode == 1 ? SW_SHOW : SW_HIDE);
+    if (g_btn_wave_test) ShowWindow(g_btn_wave_test, g_out_mode == 1 ? SW_SHOW : SW_HIDE);
+    if (g_midi_combo) ShowWindow(g_midi_combo, g_out_mode == 0 ? SW_SHOW : SW_HIDE);
+    if (g_rom_label) {
+        ShowWindow(g_rom_label, g_out_mode == 2 ? SW_SHOW : SW_HIDE);
+        SetWindowTextW(g_rom_label,
+            mt32_check_roms(NULL, 0) ? TR(S_ROM_FOUND) : TR(S_ROM_MISSING_SHORT));
+    }
+    if (g_device_label)
+        SetWindowTextW(g_device_label,
+            g_out_mode == 1 ? TR(S_WAVE_DEV) :
+            g_out_mode == 2 ? TR(S_ROM_STATUS) : L"MIDI OUT:");
+    HWND preset_label = GetDlgItem(g_hwnd, 204);
+    if (preset_label) ShowWindow(preset_label, g_kb_mode == 1 ? SW_SHOW : SW_HIDE);
+    if (g_kb_preset_combo) ShowWindow(g_kb_preset_combo, g_kb_mode == 1 ? SW_SHOW : SW_HIDE);
+    if (g_kb_detail_label) {
+        ShowWindow(g_kb_detail_label, g_kb_mode == 1 ? SW_HIDE : SW_SHOW);
+        if (g_kb_mode == 2) {
+            SetWindowTextW(g_kb_detail_label,
+                mt32_check_roms(NULL, 0) ? TR(S_ROM_FOUND) : TR(S_ROM_MISSING_SHORT));
+        } else if (g_kb_mode == 0) {
+            wchar_t dev[256] = L"", buf[320];
+            if (g_midi_combo) GetWindowTextW(g_midi_combo, dev, 255);
+            _snwprintf(buf, 319, TR(S_KB_DETAIL_MIDI), dev[0] ? dev : TR(S_NO_MIDI));
+            SetWindowTextW(g_kb_detail_label, buf);
+        }
+    }
+    if (g_kb_radio_fm) {
+        SendMessageW(g_kb_radio_fm, BM_SETCHECK, g_kb_mode == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_kb_radio_midi, BM_SETCHECK, g_kb_mode == 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_kb_radio_mt32, BM_SETCHECK, g_kb_mode == 2 ? BST_CHECKED : BST_UNCHECKED, 0);
+        InvalidateRect(g_kb_radio_fm, NULL, TRUE);
+        InvalidateRect(g_kb_radio_midi, NULL, TRUE);
+        InvalidateRect(g_kb_radio_mt32, NULL, TRUE);
+    }
+    kb_update_label_idle();
+}
+static void set_kb_output(int mode, int announce)
+{
+    if (mode < 0 || mode > 2) mode = 1;
+    int mt32_wanted = (mode == 2);
+    if (mode == 2 && !mt32_bridge_start()) mode = 1;  /* missing ROM: fall back FM */
+    if (mode != g_kb_mode) {
+        for (int ch = 0; ch < 16; ch++) {   /* no stuck notes on old route */
+            kb_forward_for_mode(g_kb_mode, 0xB0 | ch, 123, 0);
+            kb_forward_for_mode(g_kb_mode, 0xB0 | ch, 64, 0);
+        }
+        EnterCriticalSection(&g_lock);
+        kb_all_off(&g_kb);
+        LeaveCriticalSection(&g_lock);
+    }
+    g_kb_mode = mode;
+    if (mode == 1) wave_open();
+    WritePrivateProfileStringW(L"MMDSP", L"KbOutput",
+        mode == 2 ? L"MT32" : mode == 1 ? L"FM" : L"MIDI", g_ini);
+    update_lower_ui();
+    if (announce) {
+        if (mt32_wanted && mode == 1) set_status(TR(S_MT32_MISSING));
+        else set_status(TR(S_KB_DEST_SET), kb_mode_name(mode));
+    }
+}
+/* Keyboard service: route queued MIDI IN events (~1ms poll), and pump
+   FM audio while no MDX is playing so keys sound immediately.  During
+   FM MDX playback the play thread mixes keyboard voices in instead. */
+static DWORD WINAPI kb_thread(LPVOID arg)
+{
+    (void)arg;
+    while (!g_kb_stop) {
+        int did = 0;
+        while (g_kb_q_head != g_kb_q_tail) {
+            KbEvent ev = g_kb_queue[g_kb_q_head];
+            InterlockedExchange(&g_kb_q_head, (g_kb_q_head + 1) & 255);
+            EnterCriticalSection(&g_lock);
+            int is_on = kb_route(&g_kb, g_kb_mode == 1, ev.st, ev.d1, ev.d2,
+                                 kb_forward_cb, NULL);
+            int note = g_kb.last_note, vel = g_kb.last_vel;
+            int preset = g_kb.preset;
+            LeaveCriticalSection(&g_lock);
+            if (is_on && g_hwnd)
+                PostMessageW(g_hwnd, WM_APP_KBNOTE,
+                             (WPARAM)(note | (vel << 8) | (preset << 16)), 0);
+            did = 1;
+        }
+        if (g_kb_mode == 1 && g_midi_in && !(g_playing && g_out_fm) &&
+            (LONG)(GetTickCount() - g_kb_pump_hold_until) >= 0) {
+            if (!g_wave && wave_open() != 0) { Sleep(50); continue; }
+            int queued = 0;
+            for (int b = 0; b < WAVE_BUFS; b++)
+                if (g_wave_queued[b] && !(g_wave_hdr[b].dwFlags & WHDR_DONE))
+                    queued++;
+            WAVEHDR *hdr = &g_wave_hdr[g_wave_next];
+            if (queued >= 2 || (g_wave_queued[g_wave_next] &&
+                                !(hdr->dwFlags & WHDR_DONE))) {
+                Sleep(1);
+                continue;
+            }
+            EnterCriticalSection(&g_wave_lock);
+            if (!(g_playing && g_out_fm) && g_wave) {
+                EnterCriticalSection(&g_lock);
+                kb_render(&g_kb, g_wave_data[g_wave_next], WAVE_FRAMES,
+                          g_player.master_vol);
+                LeaveCriticalSection(&g_lock);
+                hdr->dwFlags &= ~WHDR_DONE;
+                g_wave_queued[g_wave_next] = 1;
+                if (waveOutWrite(g_wave, hdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+                    g_wave_queued[g_wave_next] = 0;
+                    hdr->dwFlags |= WHDR_DONE;
+                    Sleep(20);
+                }
+                g_wave_next = (g_wave_next + 1) % WAVE_BUFS;
+            }
+            LeaveCriticalSection(&g_wave_lock);
+            did = 1;
+        }
+        if (!did) Sleep(1);
+    }
+    return 0;
+}
+
 /* ---- FM waveOut ---- */
 static int wave_open(void)
 {
@@ -1285,21 +1907,26 @@ static int wave_open(void)
 }
 static void wave_stop(void)
 {
+    EnterCriticalSection(&g_wave_lock);
     if (g_wave) {
         waveOutReset(g_wave);
         for (int i = 0; i < WAVE_BUFS; i++) g_wave_queued[i] = 0;
     }
+    LeaveCriticalSection(&g_wave_lock);
 }
 static void wave_close(void)
 {
-    if (!g_wave) return;
-    waveOutReset(g_wave);
-    for (int i = 0; i < WAVE_BUFS; i++) {
-        g_wave_queued[i] = 0;
-        waveOutUnprepareHeader(g_wave, &g_wave_hdr[i], sizeof(WAVEHDR));
+    EnterCriticalSection(&g_wave_lock);
+    if (g_wave) {
+        waveOutReset(g_wave);
+        for (int i = 0; i < WAVE_BUFS; i++) {
+            g_wave_queued[i] = 0;
+            waveOutUnprepareHeader(g_wave, &g_wave_hdr[i], sizeof(WAVEHDR));
+        }
+        waveOutClose(g_wave);
+        g_wave = NULL;
     }
-    waveOutClose(g_wave);
-    g_wave = NULL;
+    LeaveCriticalSection(&g_wave_lock);
 }
 static void wave_fill_combo(void)
 {
@@ -1337,6 +1964,7 @@ static void wave_test_tone(void)
         set_status(TR(S_FM_DEV_FAIL));
         return;
     }
+    g_kb_pump_hold_until = GetTickCount() + 700;  /* let the tone play out */
     wave_stop();
     if (g_wave) waveOutRestart(g_wave);
     for (int b = 0; b < WAVE_BUFS; b++) {
@@ -1359,11 +1987,16 @@ static void wave_test_tone(void)
 }
 /* Switch output FM <-> MIDI.  Sounding notes stop on the old output;
    the song position keeps going and new notes sound on the new output. */
-static void set_output(int fm, int announce)
+static void set_output(int mode, int announce)
 {
-    if (fm == g_out_fm && announce) return;
+    int mt32_wanted = (mode == 2);
+    if (mode == 2 && !mt32_bridge_start()) mode = 1; /* missing ROM: prompt below, fall back FM */
+    int fm = (mode == 1);
+    if (mode == g_out_mode && announce) return;
+    int mt32_fallback = (mt32_wanted && mode == 1);
     EnterCriticalSection(&g_lock);
     player_all_notes_off(&g_player);        /* stop notes on old output */
+    g_out_mode = mode;
     g_out_fm = fm;
     g_player.out_fm = fm;
     g_player.fm.tick_acc = 0;
@@ -1388,14 +2021,22 @@ static void set_output(int fm, int announce)
         if (wave_open() != 0 && announce)
             set_status(TR(S_FM_OPEN_FAIL));
         else if (g_wave && !g_paused) waveOutRestart(g_wave);
-    } else {
-        wave_stop();
+    } else if (g_kb_mode != 1) {
+        wave_stop();       /* keep wave alive for independent FM keyboard */
     }
-    SendMessageW(g_radio_fm, BM_SETCHECK, fm ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_radio_midi, BM_SETCHECK, fm ? BST_UNCHECKED : BST_CHECKED, 0);
-    WritePrivateProfileStringW(L"MMDSP", L"Output", fm ? L"FM" : L"MIDI", g_ini);
+    SendMessageW(g_radio_fm, BM_SETCHECK, mode == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_radio_midi, BM_SETCHECK, mode == 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (g_radio_mt32) SendMessageW(g_radio_mt32, BM_SETCHECK, mode == 2 ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (g_radio_fm) InvalidateRect(g_radio_fm, NULL, TRUE);
+    if (g_radio_midi) InvalidateRect(g_radio_midi, NULL, TRUE);
+    if (g_radio_mt32) InvalidateRect(g_radio_mt32, NULL, TRUE);
+    WritePrivateProfileStringW(L"MMDSP", L"Output",
+        mode == 2 ? L"MT32" : mode == 1 ? L"FM" : L"MIDI", g_ini);
+    update_lower_ui();
     if (announce) {
-        if (fm) set_status(TR(S_OUT_FM), g_wave_dev_name);
+        if (mt32_fallback) set_status(TR(S_MT32_MISSING));
+        else if (mode == 2) set_status(TR(S_OUT_MT32));
+        else if (fm) set_status(TR(S_OUT_FM), g_wave_dev_name);
         else set_status(TR(S_OUT_MIDI));
     }
     InvalidateRect(g_hwnd, NULL, FALSE);
@@ -1436,7 +2077,7 @@ static DWORD WINAPI play_thread(LPVOID arg)
                 int n = (int)ceil(g_player.fm.tick_acc);
                 if (n > WAVE_FRAMES - done_frames) n = WAVE_FRAMES - done_frames;
                 if (n < 1) n = 1;
-                fm_render(&g_player, g_wave_data[g_wave_next] + done_frames * 2, n);
+                fm_render_kb(&g_player, &g_kb, g_wave_data[g_wave_next] + done_frames * 2, n);
                 g_player.fm.tick_acc -= n;
                 done_frames += n;
             }
@@ -1523,7 +2164,7 @@ static void stop_playback(int join)
 static int play_entry(int idx)
 {
     if (idx < 0 || idx >= g_count) return -1;
-    if (!g_out_fm && !g_midi_out) {
+    if (g_out_mode == 0 && !g_midi_out) {
         set_status(TR(S_NO_MIDI_OUT));
         return -1;
     }
@@ -1553,7 +2194,7 @@ static int play_entry(int idx)
     if (g_out_fm) {
         wave_stop();
         if (g_wave) waveOutRestart(g_wave);
-    } else midi_sysex_gs_reset();
+    } else if (g_out_mode == 0) midi_sysex_gs_reset();
     if (!g_out_fm) {
         for (int ch = 0; ch < FM_TRACKS; ch++) {
             midi_cb(NULL, 0xB0|ch, 101, 0); midi_cb(NULL, 0xB0|ch, 100, 0);
@@ -1568,7 +2209,8 @@ static int play_entry(int idx)
     g_playing = 1;
     g_thread = CreateThread(NULL, 0, play_thread, NULL, 0, NULL);
     SetWindowTextW(g_btn_play, TR(S_PAUSE));
-    if (g_out_fm) set_status(TR(S_NOW_FM), g_wave_dev_name, g_entries[idx].rel);
+    if (g_out_mode == 2) set_status(TR(S_NOW_MT32), g_entries[idx].rel);
+    else if (g_out_fm) set_status(TR(S_NOW_FM), g_wave_dev_name, g_entries[idx].rel);
     else set_status(TR(S_NOW), g_entries[idx].rel);
     /* highlight in list if visible */
     for (int i = 0; i < g_view_count; i++)
@@ -1613,7 +2255,7 @@ static void paint_panel(HDC hdc, RECT *rc)
     _snwprintf(line, 1023, L"MMDSP  %s", g_now_title[0] ? g_now_title : TR(S_NOT_PLAYING));
     TextOutW(hdc, 14, 8, line, (int)wcslen(line));
     SelectObject(hdc, g_font);
-    SetTextColor(hdc, RGB(120, 220, 120));
+    SetTextColor(hdc, RGB(190, 255, 190));
     EnterCriticalSection(&g_lock);
     double bpm = g_player.bpm;
     long ticks = g_player.tick_count;
@@ -1641,7 +2283,7 @@ static void paint_panel(HDC hdc, RECT *rc)
         int x = 14 + t * col_w;
         wchar_t lab[8];
         _snwprintf(lab, 7, L"%c", t < 8 ? 'A' + t : 'P' + t - 8);
-        SetTextColor(hdc, used[t] ? RGB(255, 255, 0) : RGB(70, 70, 70));
+        SetTextColor(hdc, used[t] ? RGB(255, 255, 0) : RGB(150, 150, 150));
         TextOutW(hdc, x + col_w/2 - 5, 72, lab, 1);
         /* bar background */
         RECT bar = {x + 4, 94, x + col_w - 6, 150};
@@ -1663,9 +2305,9 @@ static void paint_panel(HDC hdc, RECT *rc)
             TextOutW(hdc, x + 2, 154, nn, (int)wcslen(nn));
         }
     }
-    SetTextColor(hdc, RGB(90, 160, 90));
+    SetTextColor(hdc, RGB(190, 240, 190));
     SelectObject(hdc, g_font);
-    const wchar_t *hint = g_out_fm ? TR(S_HINT_FM) : TR(S_HINT_MIDI);
+    const wchar_t *hint = g_out_mode == 2 ? TR(S_HINT_MT32) : g_out_fm ? TR(S_HINT_FM) : TR(S_HINT_MIDI);
     TextOutW(hdc, 14, 176, hint, (int)wcslen(hint));
 }
 
@@ -1682,10 +2324,35 @@ static void apply_language(HWND hwnd)
     SetWindowTextW(GetDlgItem(hwnd, ID_RESCAN), TR(S_RESCAN));
     SetWindowTextW(GetDlgItem(hwnd, ID_FOLDER), TR(S_FOLDER));
     SendMessageW(g_filter, EM_SETCUEBANNER, TRUE, (LPARAM)TR(S_FILTER));
-    SetWindowTextW(GetDlgItem(hwnd, 201), TR(S_OUTPUT));
+    SetWindowTextW(GetDlgItem(hwnd, 210), TR(S_ZONE_OUTPUT));
+    SetWindowTextW(GetDlgItem(hwnd, 211), TR(S_ZONE_KB));
+    SetWindowTextW(GetDlgItem(hwnd, 212), TR(S_ZONE_STATUS));
+    SetWindowTextW(GetDlgItem(hwnd, 206), TR(S_KB_DEST));
     SetWindowTextW(g_radio_fm, TR(S_FM_LOCAL));
+    SetWindowTextW(g_radio_midi, TR(S_MIDI_HW));
+    if (g_radio_mt32) SetWindowTextW(g_radio_mt32, L"MT-32 ROM");
+    if (g_kb_radio_fm) {
+        SetWindowTextW(g_kb_radio_fm, TR(S_KB_DEST_FM));
+        SetWindowTextW(g_kb_radio_midi, TR(S_MIDI_HW));
+        SetWindowTextW(g_kb_radio_mt32, L"MT-32 ROM");
+    }
     SetWindowTextW(g_btn_wave_test, TR(S_FM_TEST));
     SetWindowTextW(GetDlgItem(hwnd, 200), TR(S_VOLUME));
+    SetWindowTextW(GetDlgItem(hwnd, 203), TR(S_KB_IN));
+    SetWindowTextW(GetDlgItem(hwnd, 204), TR(S_KB_PRESET));
+    SetWindowTextW(GetDlgItem(hwnd, ID_KB_REFRESH), TR(S_KB_REFRESH));
+    InvalidateRect(g_btn_cont, NULL, TRUE);
+    InvalidateRect(g_radio_fm, NULL, TRUE);
+    InvalidateRect(g_radio_midi, NULL, TRUE);
+    if (g_radio_mt32) InvalidateRect(g_radio_mt32, NULL, TRUE);
+    if (g_kb_radio_fm) {
+        InvalidateRect(g_kb_radio_fm, NULL, TRUE);
+        InvalidateRect(g_kb_radio_midi, NULL, TRUE);
+        InvalidateRect(g_kb_radio_mt32, NULL, TRUE);
+    }
+    update_lower_ui();
+    kb_fill_combo(0, 0);
+    kb_preset_fill_combo();
     if (g_wave_dev < 0) wcsncpy(g_wave_dev_name, TR(S_WAVE_DEFAULT), 127);
     wave_fill_combo();
     if (midiOutGetNumDevs() == 0) {
@@ -1701,31 +2368,72 @@ static void layout(HWND hwnd)
     RECT rc; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     int panel_h = 202;
-    int ctrl_y = h - 78;
+    /* Lower GUI is three labelled zones under the transport row:
+       playback output / USB keyboard / volume & status. */
+    int ctrl_y = h - 244;
+    if (ctrl_y < panel_h + 40) ctrl_y = panel_h + 40;
     MoveWindow(g_list, 8, panel_h + 4, w - 16, ctrl_y - panel_h - 10, TRUE);
     int x = 8;
     struct { HWND h; int w; } row1[] = {
-        {g_btn_play, 92}, {GetDlgItem(hwnd, ID_STOP), 72},
-        {GetDlgItem(hwnd, ID_PREV), 72}, {GetDlgItem(hwnd, ID_NEXT), 72},
-        {g_btn_cont, 104}, {g_btn_loop, 104},
-        {GetDlgItem(hwnd, ID_RESCAN), 92}, {GetDlgItem(hwnd, ID_FOLDER), 104},
+        {g_btn_play, 96}, {GetDlgItem(hwnd, ID_STOP), 80},
+        {GetDlgItem(hwnd, ID_PREV), 88}, {GetDlgItem(hwnd, ID_NEXT), 88},
+        {g_btn_cont, 122}, {g_btn_loop, 126},
+        {GetDlgItem(hwnd, ID_RESCAN), 104}, {GetDlgItem(hwnd, ID_FOLDER), 152},
     };
     for (size_t i = 0; i < sizeof(row1)/sizeof(row1[0]); i++) {
         MoveWindow(row1[i].h, x, ctrl_y, row1[i].w, 30, TRUE);
         x += row1[i].w + 6;
     }
-    MoveWindow(g_filter, x, ctrl_y, w - x - 8 > 80 ? w - x - 8 : 80, 30, TRUE);
-    MoveWindow(GetDlgItem(hwnd, 201), 8, ctrl_y + 42, 44, 26, TRUE);
-    MoveWindow(g_radio_fm, 54, ctrl_y + 40, 118, 26, TRUE);
-    MoveWindow(g_radio_midi, 176, ctrl_y + 40, 66, 26, TRUE);
-    MoveWindow(g_midi_combo, 248, ctrl_y + 38, 190, 200, TRUE);
-    MoveWindow(g_wave_combo, 444, ctrl_y + 38, 200, 200, TRUE);
-    MoveWindow(g_btn_wave_test, 650, ctrl_y + 40, 76, 26, TRUE);
-    MoveWindow(GetDlgItem(hwnd, 200), 732, ctrl_y + 42, 36, 26, TRUE);
-    MoveWindow(g_vol, 770, ctrl_y + 40, 110, 26, TRUE);
-    MoveWindow(g_status, 886, ctrl_y + 42, w - 886 - 176 > 60 ? w - 886 - 176 : 60, 26, TRUE);
-    MoveWindow(GetDlgItem(hwnd, 202), w - 168, ctrl_y + 42, 62, 26, TRUE);
-    MoveWindow(g_lang_combo, w - 104, ctrl_y + 38, 96, 120, TRUE);
+    MoveWindow(g_filter, x, ctrl_y, w - x - 8 > 120 ? w - x - 8 : 120, 30, TRUE);
+
+    /* Zone 1: playback output (MDX) — route segmented + its device only */
+    int zy = ctrl_y + 38;
+    g_zone_output = (RECT){8, zy, w - 8, zy + 62};
+    MoveWindow(GetDlgItem(hwnd, 210), 18, zy + 3, 260, 20, TRUE);
+    int oy = zy + 26;
+    MoveWindow(g_radio_fm, 16, oy, 150, 30, TRUE);
+    MoveWindow(g_radio_midi, 172, oy, 190, 30, TRUE);
+    if (g_radio_mt32) MoveWindow(g_radio_mt32, 368, oy, 140, 30, TRUE);
+    MoveWindow(g_device_label, 516, oy + 5, 160, 24, TRUE);
+    int dev_x = 682, dev_w = w - dev_x - 116;
+    if (dev_w < 220) dev_w = 220;
+    MoveWindow(g_midi_combo, dev_x, oy + 2, dev_w, 200, TRUE);
+    MoveWindow(g_wave_combo, dev_x, oy + 2, dev_w, 200, TRUE);
+    MoveWindow(g_rom_label, dev_x, oy + 5, dev_w + 104, 24, TRUE);
+    MoveWindow(g_btn_wave_test, dev_x + dev_w + 8, oy + 2, 96, 26, TRUE);
+
+    /* Zone 2: USB keyboard — IN device row, then sound route row */
+    zy = ctrl_y + 106;
+    g_zone_kb = (RECT){8, zy, w - 8, zy + 86};
+    MoveWindow(GetDlgItem(hwnd, 211), 18, zy + 3, 260, 20, TRUE);
+    int ky = zy + 24;
+    MoveWindow(GetDlgItem(hwnd, 203), 16, ky + 4, 104, 24, TRUE);
+    MoveWindow(g_kb_combo, 124, ky, 300, 200, TRUE);
+    MoveWindow(GetDlgItem(hwnd, ID_KB_REFRESH), 432, ky + 2, 84, 26, TRUE);
+    MoveWindow(g_kb_note_label, 528, ky + 4, w - 528 - 16 > 220 ? w - 528 - 16 : 220, 24, TRUE);
+    ky = zy + 54;
+    MoveWindow(GetDlgItem(hwnd, 206), 16, ky + 5, 128, 24, TRUE);
+    if (g_kb_radio_fm) {
+        MoveWindow(g_kb_radio_fm, 148, ky, 118, 28, TRUE);
+        MoveWindow(g_kb_radio_midi, 272, ky, 150, 28, TRUE);
+        MoveWindow(g_kb_radio_mt32, 428, ky, 140, 28, TRUE);
+    }
+    MoveWindow(GetDlgItem(hwnd, 204), 582, ky + 5, 82, 24, TRUE);
+    MoveWindow(g_kb_preset_combo, 668, ky + 1, 190, 160, TRUE);
+    MoveWindow(g_kb_detail_label, 582, ky + 5, w - 582 - 16 > 260 ? w - 582 - 16 : 260, 24, TRUE);
+
+    /* Zone 3: volume + status + language */
+    zy = ctrl_y + 198;
+    g_zone_status = (RECT){8, zy, w - 8, zy + 42};
+    MoveWindow(GetDlgItem(hwnd, 212), 18, zy + 11, 118, 24, TRUE);
+    MoveWindow(GetDlgItem(hwnd, 200), 142, zy + 11, 60, 24, TRUE);
+    MoveWindow(g_vol, 206, zy + 9, 188, 26, TRUE);
+    MoveWindow(g_status, 408, zy + 11, w - 408 - 196, 24, TRUE);
+    MoveWindow(GetDlgItem(hwnd, 202), w - 184, zy + 11, 78, 24, TRUE);
+    MoveWindow(g_lang_combo, w - 104, zy + 8, 88, 120, TRUE);
+    InvalidateRect(hwnd, &g_zone_output, FALSE);
+    InvalidateRect(hwnd, &g_zone_kb, FALSE);
+    InvalidateRect(hwnd, &g_zone_status, FALSE);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1746,18 +2454,32 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CreateWindowW(L"BUTTON", TR(S_STOP), btn, 0,0,10,10, hwnd, (HMENU)ID_STOP, NULL, NULL);
         CreateWindowW(L"BUTTON", TR(S_PREV), btn, 0,0,10,10, hwnd, (HMENU)ID_PREV, NULL, NULL);
         CreateWindowW(L"BUTTON", TR(S_NEXT), btn, 0,0,10,10, hwnd, (HMENU)ID_NEXT, NULL, NULL);
-        g_btn_cont = CreateWindowW(L"BUTTON", TR(S_CONT), btn | BS_AUTOCHECKBOX, 0,0,10,10, hwnd, (HMENU)ID_CONT, NULL, NULL);
+        g_btn_cont = CreateWindowW(L"BUTTON", TR(S_CONT), btn | BS_OWNERDRAW, 0,0,10,10, hwnd, (HMENU)ID_CONT, NULL, NULL);
         g_btn_loop = CreateWindowW(L"BUTTON", loop_label(), btn, 0,0,10,10, hwnd, (HMENU)ID_LOOP, NULL, NULL);
         CreateWindowW(L"BUTTON", TR(S_RESCAN), btn, 0,0,10,10, hwnd, (HMENU)ID_RESCAN, NULL, NULL);
         CreateWindowW(L"BUTTON", TR(S_FOLDER), btn, 0,0,10,10, hwnd, (HMENU)ID_FOLDER, NULL, NULL);
         g_filter = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0,0,10,10, hwnd, (HMENU)ID_FILTER, NULL, NULL);
         SendMessageW(g_filter, EM_SETCUEBANNER, TRUE, (LPARAM)TR(S_FILTER));
-        CreateWindowW(L"STATIC", TR(S_OUTPUT), WS_CHILD | WS_VISIBLE, 8,0,44,26, hwnd, (HMENU)201, NULL, NULL);
+        CreateWindowW(L"STATIC", TR(S_ZONE_OUTPUT), WS_CHILD | WS_VISIBLE, 8,0,260,20, hwnd, (HMENU)210, NULL, NULL);
+        CreateWindowW(L"STATIC", TR(S_ZONE_KB), WS_CHILD | WS_VISIBLE, 8,0,260,20, hwnd, (HMENU)211, NULL, NULL);
+        CreateWindowW(L"STATIC", TR(S_ZONE_STATUS), WS_CHILD | WS_VISIBLE, 8,0,118,24, hwnd, (HMENU)212, NULL, NULL);
+        g_device_label = CreateWindowW(L"STATIC", L"MIDI OUT:", WS_CHILD | WS_VISIBLE, 0,0,118,24, hwnd, (HMENU)213, NULL, NULL);
+        g_rom_label = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0,0,300,24, hwnd, (HMENU)214, NULL, NULL);
+        g_kb_detail_label = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0,0,300,24, hwnd, (HMENU)215, NULL, NULL);
+        CreateWindowW(L"STATIC", TR(S_KB_DEST), WS_CHILD | WS_VISIBLE, 0,0,128,24, hwnd, (HMENU)206, NULL, NULL);
         g_radio_fm = CreateWindowW(L"BUTTON", TR(S_FM_LOCAL),
-            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0,0,10,10, hwnd, (HMENU)ID_OUT_FM, NULL, NULL);
-        g_radio_midi = CreateWindowW(L"BUTTON", L"MIDI",
-            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0,0,10,10, hwnd, (HMENU)ID_OUT_MIDI, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_GROUP, 0,0,10,10, hwnd, (HMENU)ID_OUT_FM, NULL, NULL);
+        g_radio_midi = CreateWindowW(L"BUTTON", TR(S_MIDI_HW),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0,0,10,10, hwnd, (HMENU)ID_OUT_MIDI, NULL, NULL);
+        g_radio_mt32 = CreateWindowW(L"BUTTON", L"MT-32 ROM",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0,0,10,10, hwnd, (HMENU)ID_OUT_MT32, NULL, NULL);
+        g_kb_radio_fm = CreateWindowW(L"BUTTON", TR(S_KB_DEST_FM),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_GROUP, 0,0,10,10, hwnd, (HMENU)ID_KB_OUT_FM, NULL, NULL);
+        g_kb_radio_midi = CreateWindowW(L"BUTTON", TR(S_MIDI_HW),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0,0,10,10, hwnd, (HMENU)ID_KB_OUT_MIDI, NULL, NULL);
+        g_kb_radio_mt32 = CreateWindowW(L"BUTTON", L"MT-32 ROM",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0,0,10,10, hwnd, (HMENU)ID_KB_OUT_MT32, NULL, NULL);
         g_midi_combo = CreateWindowW(L"COMBOBOX", L"",
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,0,10,10, hwnd, (HMENU)ID_MIDI, NULL, NULL);
         g_wave_combo = CreateWindowW(L"COMBOBOX", L"",
@@ -1771,6 +2493,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
                                  0,0,10,10, hwnd, (HMENU)ID_STATUS, NULL, NULL);
         CreateWindowW(L"STATIC", L"Language:", WS_CHILD | WS_VISIBLE, 0,0,62,26, hwnd, (HMENU)202, NULL, NULL);
+        CreateWindowW(L"STATIC", TR(S_KB_IN), WS_CHILD | WS_VISIBLE, 0,0,92,26, hwnd, (HMENU)203, NULL, NULL);
+        g_kb_combo = CreateWindowW(L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,0,10,10, hwnd, (HMENU)ID_KB_IN, NULL, NULL);
+        CreateWindowW(L"BUTTON", TR(S_KB_REFRESH), btn, 0,0,10,10, hwnd, (HMENU)ID_KB_REFRESH, NULL, NULL);
+        CreateWindowW(L"STATIC", TR(S_KB_PRESET), WS_CHILD | WS_VISIBLE, 0,0,82,26, hwnd, (HMENU)204, NULL, NULL);
+        g_kb_preset_combo = CreateWindowW(L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,0,10,10, hwnd, (HMENU)ID_KB_PRESET, NULL, NULL);
+        g_kb_note_label = CreateWindowW(L"STATIC", TR(S_KB_NONE_READY),
+            WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,10,10, hwnd, (HMENU)205, NULL, NULL);
         g_lang_combo = CreateWindowW(L"COMBOBOX", L"",
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,0,10,10, hwnd, (HMENU)ID_LANG, NULL, NULL);
         SendMessageW(g_lang_combo, CB_ADDSTRING, 0, (LPARAM)L"中文");
@@ -1778,8 +2509,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(g_lang_combo, CB_ADDSTRING, 0, (LPARAM)L"日本語");
         SendMessageW(g_lang_combo, CB_SETCURSEL, g_lang, 0);
         HWND kids[] = {g_list, g_btn_play, g_btn_cont, g_btn_loop, g_filter,
-                       g_midi_combo, g_wave_combo, g_btn_wave_test, g_status, g_radio_fm, g_radio_midi,
-                       GetDlgItem(hwnd, 200), GetDlgItem(hwnd, 201), GetDlgItem(hwnd, 202), g_lang_combo};
+                       g_midi_combo, g_wave_combo, g_btn_wave_test, g_status, g_radio_fm, g_radio_midi, g_radio_mt32,
+                       g_kb_combo, g_kb_preset_combo, g_kb_note_label,
+                       GetDlgItem(hwnd, ID_KB_REFRESH),
+                       GetDlgItem(hwnd, 200), GetDlgItem(hwnd, 202),
+                       GetDlgItem(hwnd, 203), GetDlgItem(hwnd, 204), GetDlgItem(hwnd, 206),
+                       GetDlgItem(hwnd, 210), GetDlgItem(hwnd, 211), GetDlgItem(hwnd, 212),
+                       g_device_label, g_rom_label, g_kb_detail_label,
+                       g_kb_radio_fm, g_kb_radio_midi, g_kb_radio_mt32, g_lang_combo};
         for (size_t i = 0; i < sizeof(kids)/sizeof(kids[0]); i++)
             SendMessageW(kids[i], WM_SETFONT, (WPARAM)g_font, TRUE);
         for (int id = ID_STOP; id <= ID_FOLDER; id++) {
@@ -1788,6 +2525,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         SendMessageW(g_btn_cont, BM_SETCHECK, g_continuous ? BST_CHECKED : BST_UNCHECKED, 0);
         DragAcceptFiles(hwnd, TRUE);
+        return 0; }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mm = (MINMAXINFO *)lp;
+        mm->ptMinTrackSize.x = 1180;
+        mm->ptMinTrackSize.y = 720;
         return 0; }
     case WM_SIZE: layout(hwnd); return 0;
     case WM_PAINT: {
@@ -1801,6 +2543,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         paint_panel(mem, &panel);
         BitBlt(hdc, 0, 0, rc.right, 202, mem, 0, 0, SRCCOPY);
         DeleteObject(bmp); DeleteDC(mem);
+        /* lower-GUI zone frames (titles/controls are child windows) */
+        RECT zones[3] = {g_zone_output, g_zone_kb, g_zone_status};
+        for (int i = 0; i < 3; i++) {
+            if (zones[i].right <= zones[i].left) continue;
+            HBRUSH zb = CreateSolidBrush(RGB(20, 26, 20));
+            FillRect(hdc, &zones[i], zb); DeleteObject(zb);
+            HPEN zp = CreatePen(PS_SOLID, 1, RGB(80, 130, 80));
+            HGDIOBJ op = SelectObject(hdc, zp);
+            HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            RoundRect(hdc, zones[i].left, zones[i].top, zones[i].right, zones[i].bottom, 10, 10);
+            SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(zp);
+        }
         EndPaint(hwnd, &ps);
         return 0; }
     case WM_ERASEBKGND: {
@@ -1808,6 +2562,61 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HBRUSH b = CreateSolidBrush(RGB(16, 16, 16));
         FillRect((HDC)wp, &rc, b); DeleteObject(b);
         return 1; }
+
+    case WM_DRAWITEM: {
+        /* Radio/checkbox are owner-drawn: with Common-Controls v6 visual
+         * styles the themed button text ignores WM_CTLCOLORBTN and stays
+         * black on the dark panel (real-machine report 2026-12-23).
+         * Drawing them here guarantees bright text on every machine. */
+        DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT *)lp;
+        if (di->CtlID != ID_CONT && di->CtlID != ID_OUT_FM && di->CtlID != ID_OUT_MIDI && di->CtlID != ID_OUT_MT32 &&
+            di->CtlID != ID_KB_OUT_FM && di->CtlID != ID_KB_OUT_MIDI && di->CtlID != ID_KB_OUT_MT32) break;
+        HDC hdc = di->hDC; RECT rc = di->rcItem;
+        int checked = SendMessageW(di->hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        int segmented = di->CtlID != ID_CONT;
+        HBRUSH bg = CreateSolidBrush(segmented && checked ? RGB(24, 92, 48) :
+                                     segmented ? RGB(28, 36, 28) : RGB(16, 16, 16));
+        if (segmented) {
+            HPEN bp = CreatePen(PS_SOLID, 1, checked ? RGB(120, 255, 160) : RGB(90, 130, 90));
+            HGDIOBJ op2 = SelectObject(hdc, bp);
+            HGDIOBJ ob2 = SelectObject(hdc, bg);
+            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+            SelectObject(hdc, ob2); SelectObject(hdc, op2); DeleteObject(bp);
+        } else FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        int cy = (rc.top + rc.bottom) / 2;
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(240, 255, 240));
+        HGDIOBJ oldpen = SelectObject(hdc, pen);
+        HGDIOBJ oldbrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        if (di->CtlID == ID_CONT) {
+            Rectangle(hdc, rc.left + 2, cy - 8, rc.left + 18, cy + 8);
+            if (checked) {
+                MoveToEx(hdc, rc.left + 5, cy, NULL);
+                LineTo(hdc, rc.left + 9, cy + 5);
+                LineTo(hdc, rc.left + 16, cy - 5);
+            }
+        } else {
+            Ellipse(hdc, rc.left + 2, cy - 8, rc.left + 18, cy + 8);
+            if (checked) {
+                HBRUSH dot = CreateSolidBrush(RGB(240, 255, 240));
+                SelectObject(hdc, dot);
+                Ellipse(hdc, rc.left + 6, cy - 4, rc.left + 14, cy + 4);
+                SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                DeleteObject(dot);
+            }
+        }
+        SelectObject(hdc, oldbrush); SelectObject(hdc, oldpen); DeleteObject(pen);
+        wchar_t txt[128];
+        GetWindowTextW(di->hwndItem, txt, 127);
+        HFONT font = (HFONT)SendMessageW(di->hwndItem, WM_GETFONT, 0, 0);
+        HGDIOBJ oldfont = font ? SelectObject(hdc, font) : NULL;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(240, 255, 240));
+        RECT tr = rc; tr.left += 24;
+        DrawTextW(hdc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (oldfont) SelectObject(hdc, oldfont);
+        if (di->itemState & ODS_FOCUS) DrawFocusRect(hdc, &rc);
+        return TRUE; }
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLOREDIT: {
         SetTextColor((HDC)wp, RGB(0, 255, 140));
@@ -1815,11 +2624,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         static HBRUSH black = NULL;
         if (!black) black = CreateSolidBrush(RGB(0, 0, 0));
         return (LRESULT)black; }
+    case WM_CTLCOLORBTN:
     case WM_CTLCOLORSTATIC: {
-        SetTextColor((HDC)wp, RGB(160, 230, 160));
-        SetBkColor((HDC)wp, RGB(16, 16, 16));
+        SetTextColor((HDC)wp, RGB(240, 255, 240));
+        SetBkColor((HDC)wp, RGB(20, 26, 20));
         static HBRUSH dark = NULL;
-        if (!dark) dark = CreateSolidBrush(RGB(16, 16, 16));
+        if (!dark) dark = CreateSolidBrush(RGB(20, 26, 20));
         return (LRESULT)dark; }
     case WM_APP_TICKUI: {
         EnterCriticalSection(&g_lock);
@@ -1830,6 +2640,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         LeaveCriticalSection(&g_lock);
         RECT panel = {0, 0, 10000, 202};
         InvalidateRect(hwnd, &panel, FALSE);
+        return 0; }
+    case WM_APP_KBNOTE: {
+        static const wchar_t *nn[12] = {L"C",L"C#",L"D",L"D#",L"E",L"F",
+                                        L"F#",L"G",L"G#",L"A",L"A#",L"B"};
+        int note = (int)(wp & 0xff), vel = (int)((wp >> 8) & 0xff);
+        int preset = (int)((wp >> 16) & 0xff);
+        wchar_t buf[160];
+        if (g_kb_mode == 1)
+            _snwprintf(buf, 159, L"♪ %s%d  vel %d  %s",
+                       nn[note % 12], note / 12 - 1, vel,
+                       g_kb_preset_names[preset & 3][g_lang]);
+        else
+            _snwprintf(buf, 159, L"♪ %s%d  vel %d  -> %s",
+                       nn[note % 12], note / 12 - 1, vel,
+                       g_kb_mode == 2 ? L"MT-32 ROM" : L"MIDI");
+        SetWindowTextW(g_kb_note_label, buf);
+        /* keep preset combo in sync if program change switched it */
+        if ((int)SendMessageW(g_kb_preset_combo, CB_GETCURSEL, 0, 0) != (preset & 3))
+            SendMessageW(g_kb_preset_combo, CB_SETCURSEL, preset & 3, 0);
         return 0; }
     case WM_APP_SONG_END: {
         SetWindowTextW(g_btn_play, TR(S_PLAY));
@@ -1889,7 +2718,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == ID_NEXT) play_relative(1);
         else if (id == ID_PREV) play_relative(-1);
         else if (id == ID_CONT) {
-            g_continuous = SendMessageW(g_btn_cont, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_continuous = !g_continuous;
+            SendMessageW(g_btn_cont, BM_SETCHECK, g_continuous ? BST_CHECKED : BST_UNCHECKED, 0);
+            InvalidateRect(g_btn_cont, NULL, TRUE);
             WritePrivateProfileStringW(L"MMDSP", L"Continuous", g_continuous ? L"1" : L"0", g_ini);
         }
         else if (id == ID_LOOP) {
@@ -1923,6 +2754,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     WritePrivateProfileStringW(L"MMDSP", L"MidiDevice", caps.szPname, g_ini);
                     set_status(TR(S_MIDI_OUT), caps.szPname);
                 }
+                update_lower_ui();
             } else set_status(TR(S_MIDI_FAIL));
         }
         else if (id == ID_WAVE && code == CBN_SELCHANGE) {
@@ -1959,15 +2791,48 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 set_status(TR(S_LANG_SET), g_count);
             }
         }
+        else if (id == ID_KB_IN && code == CBN_SELCHANGE) {
+            int sel = (int)SendMessageW(g_kb_combo, CB_GETCURSEL, 0, 0);
+            if (kb_open_in(sel - 1, 1) == 0) kb_announce();
+            else {
+                SendMessageW(g_kb_combo, CB_SETCURSEL, 0, 0);
+                set_status(TR(S_KB_FAIL));
+                kb_update_label_idle();
+            }
+        }
+        else if (id == ID_KB_REFRESH) kb_fill_combo(1, 1);
+        else if (id == ID_KB_PRESET && code == CBN_SELCHANGE) {
+            int sel = (int)SendMessageW(g_kb_preset_combo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < KB_PRESETS) {
+                EnterCriticalSection(&g_lock);
+                g_kb.preset = sel;
+                LeaveCriticalSection(&g_lock);
+                wchar_t buf[16]; _snwprintf(buf, 15, L"%d", sel);
+                WritePrivateProfileStringW(L"MMDSP", L"KbPreset", buf, g_ini);
+                set_status(TR(S_KB_PRESET_SET), g_kb_preset_names[sel][g_lang]);
+            }
+        }
         else if (id == ID_WAVE_TEST) wave_test_tone();
+        else if (id == ID_KB_OUT_FM) set_kb_output(1, 1);
+        else if (id == ID_KB_OUT_MIDI) set_kb_output(0, 1);
+        else if (id == ID_KB_OUT_MT32) set_kb_output(2, 1);
         else if (id == ID_OUT_FM) set_output(1, 1);
         else if (id == ID_OUT_MIDI) set_output(0, 1);
+        else if (id == ID_OUT_MT32) set_output(2, 1);
         else if (id == ID_FILTER && code == EN_CHANGE) rebuild_view();
         return 0; }
     case WM_DESTROY:
+        g_kb_stop = 1;
+        if (g_kb_thread) {
+            WaitForSingleObject(g_kb_thread, 3000);
+            CloseHandle(g_kb_thread);
+            g_kb_thread = NULL;
+        }
+        kb_close_in();
         stop_playback(1);
         wave_close();
         midi_close();
+        mt32_bridge_stop();
         PostQuitMessage(0);
         return 0;
     }
@@ -1992,7 +2857,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 {
     (void)prev;
     InitializeCriticalSection(&g_lock);
+    InitializeCriticalSection(&g_wave_lock);
     player_init(&g_player, midi_cb, NULL);
+    kb_init(&g_kb);
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wchar_t *slash = wcsrchr(exe, L'\\');
@@ -2011,6 +2878,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
         GetPrivateProfileStringW(L"MMDSP", L"Language", L"zh", lang, 15, g_ini);
         g_lang = !_wcsicmp(lang, L"en") ? 1 : !_wcsicmp(lang, L"ja") ? 2 : 0;
     }
+    g_kb.preset = GetPrivateProfileIntW(L"MMDSP", L"KbPreset", 0, g_ini);
+    if (g_kb.preset < 0 || g_kb.preset >= KB_PRESETS) g_kb.preset = 0;
     load_ini_maps();
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
@@ -2024,18 +2893,29 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
     RegisterClassW(&wc);
     g_hwnd = CreateWindowExW(0, L"MMDSPMIDI",
         TR(S_TITLE),
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 700,
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 780,
         NULL, NULL, inst, NULL);
     if (!g_hwnd) return 1;
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     midi_fill_combo();
     wave_fill_combo();
+    kb_preset_fill_combo();
+    kb_fill_combo(1, 0);
     {
         wchar_t out_mode[32] = L"";
         GetPrivateProfileStringW(L"MMDSP", L"Output", L"MIDI", out_mode, 31, g_ini);
-        set_output(_wcsicmp(out_mode, L"FM") == 0 ? 1 : 0, 0);
+        int om = _wcsicmp(out_mode, L"MT32") == 0 ? 2 : _wcsicmp(out_mode, L"FM") == 0 ? 1 : 0;
+        set_output(om, 0);
+        wchar_t kb_mode[32] = L"";
+        GetPrivateProfileStringW(L"MMDSP", L"KbOutput", L"", kb_mode, 31, g_ini);
+        /* old ini has no KbOutput: keyboard followed the output, keep that */
+        int km = !kb_mode[0] ? om :
+                 _wcsicmp(kb_mode, L"MT32") == 0 ? 2 :
+                 _wcsicmp(kb_mode, L"FM") == 0 ? 1 : 0;
+        set_kb_output(km, 0);
     }
+    g_kb_thread = CreateThread(NULL, 0, kb_thread, NULL, 0, NULL);
     /* initial folder: arg > ini > exe dir */
     wchar_t start_folder[MAX_PATH] = L"";
     wchar_t play_file[MAX_PATH] = L"";
@@ -2067,7 +2947,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && GetFocus() != g_filter &&
             GetFocus() != g_midi_combo && GetFocus() != g_lang_combo &&
-            GetFocus() != g_wave_combo) {
+            GetFocus() != g_wave_combo && GetFocus() != g_kb_combo &&
+            GetFocus() != g_kb_preset_combo) {
             int handled = 1;
             switch (msg.wParam) {
             case VK_RETURN: play_entry(selected_entry()); break;
@@ -2245,5 +3126,115 @@ int main(int argc, char **argv)
     for (int t = 0; t < MAX_TRACKS; t++) printf(" %c=%d", t < 8 ? 'A'+t : 'P'+t-8, p.note_ons_ch[t]);
     printf("\n");
     return p.ended ? 0 : 1;
+}
+#endif
+
+#ifdef KBTEST
+/* Headless verification of the keyboard path: inject MIDI IN messages
+   into kb_route and measure the FM render / MIDI forward capture. */
+static long kb_fwd_count = 0;
+static int kb_fwd_last[3] = {0, 0, 0};
+static void kb_fwd(void *ctx, int status, int d1, int d2)
+{
+    (void)ctx;
+    kb_fwd_count++;
+    kb_fwd_last[0] = status; kb_fwd_last[1] = d1; kb_fwd_last[2] = d2;
+}
+static double kb_rms(KbState *k, double seconds, int *peak_out)
+{
+    int frames = (int)(seconds * FM_SR);
+    int16_t *buf = malloc(frames * 4);
+    kb_render(k, buf, frames, 127);
+    double sumsq = 0; int peak = 0;
+    for (int i = 0; i < frames * 2; i++) {
+        int v = buf[i] < 0 ? -buf[i] : buf[i];
+        if (v > peak) peak = v;
+        sumsq += (double)buf[i] * buf[i];
+    }
+    free(buf);
+    if (peak_out) *peak_out = peak;
+    return sqrt(sumsq / (frames * 2)) / 32768.0;
+}
+int main(void)
+{
+    int fail = 0;
+    KbState k; kb_init(&k);
+    int peak = 0;
+    /* silence before any note */
+    double r0 = kb_rms(&k, 0.2, &peak);
+    printf("silence rms=%.6f peak=%d\n", r0, peak);
+    if (r0 > 0.0001) fail++;
+    /* note on C4 vel 100 -> FM sound */
+    if (!kb_route(&k, 1, 0x90, 60, 100, kb_fwd, NULL)) fail++;
+    double r_on = kb_rms(&k, 0.5, &peak);
+    printf("note_on C4 vel100 rms=%.4f peak=%d (%.3f)\n", r_on, peak, peak / 32768.0);
+    if (r_on < 0.02 || peak < 3000) fail++;
+    /* held note keeps sounding (EP gentle decay, still audible) */
+    double r_hold = kb_rms(&k, 0.5, NULL);
+    printf("held rms=%.4f\n", r_hold);
+    if (r_hold < 0.005) fail++;
+    /* note off -> release, then silence */
+    kb_route(&k, 1, 0x80, 60, 0, kb_fwd, NULL);
+    double r_rel = kb_rms(&k, 0.3, NULL);
+    double r_after = kb_rms(&k, 0.5, &peak);
+    printf("release rms=%.4f after rms=%.6f peak=%d\n", r_rel, r_after, peak);
+    if (r_after > 0.001) fail++;
+    /* velocity -> volume */
+    kb_init(&k);
+    kb_route(&k, 1, 0x90, 60, 30, kb_fwd, NULL);
+    double r_soft = kb_rms(&k, 0.4, NULL);
+    kb_init(&k);
+    kb_route(&k, 1, 0x90, 60, 120, kb_fwd, NULL);
+    double r_loud = kb_rms(&k, 0.4, NULL);
+    printf("velocity rms soft30=%.4f loud120=%.4f ratio=%.2f\n",
+           r_soft, r_loud, r_soft > 0 ? r_loud / r_soft : 0);
+    if (!(r_loud > r_soft * 2.0)) fail++;
+    /* polyphony: chord of 3 */
+    kb_init(&k);
+    kb_route(&k, 1, 0x90, 60, 100, kb_fwd, NULL);
+    kb_route(&k, 1, 0x90, 64, 100, kb_fwd, NULL);
+    kb_route(&k, 1, 0x90, 67, 100, kb_fwd, NULL);
+    double r_chord = kb_rms(&k, 0.4, &peak);
+    printf("chord3 rms=%.4f peak=%d note_ons=%ld\n", r_chord, peak, k.note_ons);
+    if (r_chord < 0.02 || k.note_ons != 3) fail++;
+    /* sustain pedal holds after key release, pedal up releases */
+    kb_init(&k); k.preset = 1;   /* brass sustains */
+    kb_route(&k, 1, 0xb0, 64, 127, kb_fwd, NULL);
+    kb_route(&k, 1, 0x90, 69, 110, kb_fwd, NULL);
+    kb_rms(&k, 0.2, NULL);
+    kb_route(&k, 1, 0x80, 69, 0, kb_fwd, NULL);
+    double r_pedal = kb_rms(&k, 0.4, NULL);
+    kb_route(&k, 1, 0xb0, 64, 0, kb_fwd, NULL);
+    kb_rms(&k, 0.3, NULL);
+    double r_pedal_up = kb_rms(&k, 0.4, NULL);
+    printf("pedal held rms=%.4f pedal_up rms=%.6f\n", r_pedal, r_pedal_up);
+    if (r_pedal < 0.01 || r_pedal_up > 0.001) fail++;
+    /* every preset sounds */
+    for (int pr = 0; pr < KB_PRESETS; pr++) {
+        kb_init(&k); k.preset = pr;
+        kb_route(&k, 1, 0x90, 72, 110, kb_fwd, NULL);
+        double r = kb_rms(&k, 0.5, &peak);
+        printf("preset%d rms=%.4f peak=%d\n", pr, r, peak);
+        if (r < 0.01) fail++;
+    }
+    /* pitch bend changes pitch (render differs, still sounds) */
+    kb_init(&k);
+    kb_route(&k, 1, 0xe0, 0x7f, 0x7f, kb_fwd, NULL);   /* full up +2 st */
+    if (k.bend_semi < 1.9) fail++;
+    kb_route(&k, 1, 0x90, 60, 100, kb_fwd, NULL);
+    double r_bend = kb_rms(&k, 0.3, NULL);
+    printf("bend semi=%.2f rms=%.4f\n", k.bend_semi, r_bend);
+    if (r_bend < 0.01) fail++;
+    /* MIDI-out forward mode: messages pass through unchanged, no FM */
+    kb_init(&k); kb_fwd_count = 0;
+    kb_route(&k, 0, 0x90, 60, 100, kb_fwd, NULL);
+    kb_route(&k, 0, 0xb0, 64, 127, kb_fwd, NULL);
+    kb_route(&k, 0, 0x80, 60, 0, kb_fwd, NULL);
+    double r_fwd = kb_rms(&k, 0.2, NULL);
+    printf("forward count=%ld last=%02x %d %d fm_rms=%.6f\n",
+           kb_fwd_count, kb_fwd_last[0], kb_fwd_last[1], kb_fwd_last[2], r_fwd);
+    if (kb_fwd_count != 3 || kb_fwd_last[0] != 0x80 || r_fwd > 0.0001) fail++;
+    printf(fail ? "KBTEST FAIL (%d)\n" : "KBTEST PASS\n", fail);
+    return fail ? 1 : 0;
 }
 #endif
